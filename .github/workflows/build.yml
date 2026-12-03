@@ -48,8 +48,8 @@ jobs:
               applicationId = "com.rupom.procam"
               minSdk = 29
               targetSdk = 34
-              versionCode = 4
-              versionName = "1.5"
+              versionCode = 5
+              versionName = "1.6"
             }
             compileOptions {
               sourceCompatibility = JavaVersion.VERSION_17
@@ -76,6 +76,7 @@ jobs:
             <uses-feature android:name="android.hardware.camera" android:required="false" />
             <uses-permission android:name="android.permission.CAMERA" />
             <uses-permission android:name="android.permission.RECORD_AUDIO" />
+            <uses-permission android:name="android.permission.VIBRATE" />
             <application android:label="Pro Cam" android:largeHeap="true" android:theme="@android:style/Theme.Material.NoActionBar">
               <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden">
                 <intent-filter>
@@ -137,6 +138,10 @@ jobs:
 
           object Algo {
             var forceSigma = 0f
+            // luma noise sd of the image about to be enhanced when it is known from outside (frame differences of a burst); 0 = unknown.
+            // The built-in estimate only sees fine grain, so when this is clearly larger the noise map is scaled up (at most maxNoiseScale).
+            var knownSigma = 0f
+            var maxNoiseScale = 1.7f
             fun c8(v: Float): Int = if (v < 0f) 0 else if (v > 254.5f) 255 else (v + 0.5f).toInt()
             fun c8i(v: Int): Int = if (v < 0) 0 else if (v > 255) 255 else v
 
@@ -539,7 +544,8 @@ jobs:
                     val cbv = CB[i] + (CBD[i] - CB[i]) * wC
                     val crv = CR[i] + (CRD[i] - CR[i]) * wC
                     val skin = cbv >= -51f && cbv <= -1f && crv >= 5f && crv <= 45f
-                    if (fwv > 0f) yL *= 1f + bBr * fwv * (if (skin) 1f else 0.35f) * (1.15f - yL * (1f / 255f))
+                    // (a bright face is not brightened further: that is what pushed the red channel into clipping)
+                    if (fwv > 0f) yL *= 1f + bBr * fwv * (if (skin) 1f else 0.35f) * (1.15f - yL * (1f / 255f)) * (1f - Algo.ss(0.62f, 0.86f, yL * (1f / 255f)))
                     if (yL > 255f) yL = 255f
                     // saturation of the pixel before tone mapping (for vibrance)
                     val r0 = ys + 1.4025f * crv
@@ -561,6 +567,28 @@ jobs:
                     var dR = 1.4025f * crv * f
                     var dB = 1.7730f * cbv * f
                     var dG = -0.5094f * dR - 0.1942f * dB
+                    // coloured highlights (skin, warm light, flowers) roll off softly instead of flattening at 255 in one channel:
+                    // the brightest channel is eased towards 255 and the colour keeps its ratios. Neutral whites are not touched.
+                    val oR = yL + dR
+                    val oG = yL + dG
+                    val oB = yL + dB
+                    var mxo = oR
+                    if (oG > mxo) mxo = oG
+                    if (oB > mxo) mxo = oB
+                    if (mxo > 232f) {
+                      var mno = oR
+                      if (oG < mno) mno = oG
+                      if (oB < mno) mno = oB
+                      val kw = Algo.ss(0.10f, 0.35f, (mxo - mno) / mxo)
+                      if (kw > 0f) {
+                        val tgt = 232f + 23f * (1f - Math.exp((-(mxo - 232f) / 23f).toDouble()).toFloat())
+                        val kk = 1f + kw * (tgt / mxo - 1f)
+                        yL *= kk
+                        dR *= kk
+                        dG *= kk
+                        dB *= kk
+                      }
+                    }
                     var lim = 1f
                     if (dR > 0.01f) lim = Math.min(lim, (255f - yL) / dR) else if (dR < -0.01f) lim = Math.min(lim, yL / -dR)
                     if (dG > 0.01f) lim = Math.min(lim, (255f - yL) / dG) else if (dG < -0.01f) lim = Math.min(lim, yL / -dG)
@@ -584,6 +612,16 @@ jobs:
           fun Algo.enhance(px: IntArray, w: Int, h: Int, p: EnhParams, faces: IntArray): IntArray {
             val out = IntArray(w * h)
             val nmap = noiseMap(px, w, h)
+            val ks = Algo.knownSigma
+            if (ks > 0f) {
+              val gs = nmap.g.copyOf()
+              java.util.Arrays.sort(gs)
+              val med = Math.max(0.8f, gs[gs.size / 2])
+              if (ks > med * 1.15f) {
+                val sc = Math.min(Algo.maxNoiseScale, ks / med)
+                for (i in nmap.g.indices) nmap.g[i] *= sc
+              }
+            }
             // coarse local-brightness grid (about 16 px cells, smoothed) for shadow/highlight balance and clarity
             val gs = 16
             val gw = (w + gs - 1) / gs
@@ -1142,6 +1180,78 @@ jobs:
             var tolA = 2.0f
             var tolB = 4.2f
             var lastAccept = 1f
+            var maxFrames = 30
+            var maxK = 4f
+            var noiseK = 1f
+            private var sigSum = 0f
+            private var sigCnt = 0
+            private var effN = 1f
+
+            // The weights compare the frame difference with the noise estimate of the reference. That estimate only sees fine (3x3)
+            // roughness, so blotchy noise (phone frames at high ISO) looks much smaller than it is and good pixels would be thrown away
+            // as "motion". On flat spots only noise can differ, so the real difference level is measured there and the tolerances are
+            // scaled with it (1 = white noise). Also gives the noise level of a single frame.
+            private fun calibrate(curL: ByteArray, al: Aligned): Float {
+              val maxN = 6000
+              val uv = FloatArray(maxN)
+              val dv = FloatArray(maxN)
+              var cnt = 0
+              val sig = FloatArray(w)
+              val sy = Math.max(5, h / 80)
+              val sx = Math.max(5, w / 100)
+              var y = 6
+              while (y < h - 6 && cnt < maxN) {
+                nmap.fillRow(y, w, sig, 0)
+                val ty = Math.min(al.gh - 1, y / 32)
+                var x = 6
+                while (x < w - 6 && cnt < maxN) {
+                  val t = Math.min(al.gw - 1, x / 32)
+                  val cx = x + al.sx[ty * al.gw + t]
+                  val cy = y + al.sy[ty * al.gw + t]
+                  if (cx >= 2 && cy >= 2 && cx < w - 2 && cy < h - 2) {
+                    var s1 = 0
+                    var s2 = 0
+                    for (dy in -1..1) {
+                      for (dx in -1..1) {
+                        val l = refL[(y + dy) * w + x + dx].toInt() and 255
+                        s1 += l
+                        s2 += l * l
+                      }
+                    }
+                    val v3 = (s2 - s1 * s1 / 9f) / 9f
+                    val sg = Math.max(0.8f, sig[x])
+                    if (v3 <= 1.6f * sg * sg) {
+                      var s = 0
+                      for (dy in 0..1) {
+                        for (dx in 0..1) {
+                          val a = curL[(cy + dy) * w + cx + dx].toInt() and 255
+                          val b = refL[(y + dy) * w + x + dx].toInt() and 255
+                          s += Math.abs(a - b)
+                        }
+                      }
+                      uv[cnt] = s * 0.25f / sg
+                      val d0 = (curL[cy * w + cx].toInt() and 255) - (refL[y * w + x].toInt() and 255)
+                      dv[cnt] = Math.abs(d0).toFloat()
+                      cnt++
+                    }
+                  }
+                  x += sx
+                }
+                y += sy
+              }
+              if (cnt < 150) return 1f
+              java.util.Arrays.sort(uv, 0, cnt)
+              java.util.Arrays.sort(dv, 0, cnt)
+              sigSum += dv[cnt / 2] / (0.6745f * 1.4142f)
+              sigCnt++
+              return Math.max(1f, Math.min(maxK, uv[cnt / 2] / 1.13f))
+            }
+
+            // noise sd (luma, 0..255 units) left in the merged result: noise of one frame / sqrt(effective number of frames). 0 = unknown
+            fun mergedSigma(): Float {
+              if (sigCnt == 0) return 0f
+              return (sigSum / sigCnt) / Math.sqrt(Math.max(1.0, effN.toDouble())).toFloat()
+            }
 
             init {
               for (i in 0 until n) {
@@ -1155,15 +1265,17 @@ jobs:
 
             // merges one more frame (same size as the reference). returns the accepted fraction (0..1)
             fun add(cur: IntArray): Float {
-              if (count >= 15) return 0f
+              if (count >= maxFrames) return 0f
               val curL = Merge.luma8(cur, w, h)
               val curPyr = Merge.pyramid(curL, w, h)
               val al = Merge.align(refPyr, curPyr)
+              val kN = calibrate(curL, al)
+              noiseK = kN
               val rows = al.gh
               val next = java.util.concurrent.atomic.AtomicInteger(0)
               val accSum = java.util.concurrent.atomic.AtomicLong(0L)
-              val tolA = this.tolA
-              val tolB = this.tolB
+              val tolA = this.tolA * kN
+              val tolB = this.tolB * kN
               Par.run(Par.threads()) {
                 val bw2 = (w + 1) / 2
                 val adb = FloatArray(bw2 * 20)
@@ -1259,10 +1371,10 @@ jobs:
                       val p = cur[cyp * w + cxp]
                       val i = y * w + x
                       val j = 3 * i
-                      sum[j] = (sum[j] + ((p shr 16) and 255) * wi).toShort()
-                      sum[j + 1] = (sum[j + 1] + ((p shr 8) and 255) * wi).toShort()
-                      sum[j + 2] = (sum[j + 2] + (p and 255) * wi).toShort()
-                      ws[i] = (ws[i] + wi).toByte()
+                      sum[j] = ((sum[j].toInt() and 0xFFFF) + ((p shr 16) and 255) * wi).toShort()
+                      sum[j + 1] = ((sum[j + 1].toInt() and 0xFFFF) + ((p shr 8) and 255) * wi).toShort()
+                      sum[j + 2] = ((sum[j + 2].toInt() and 0xFFFF) + (p and 255) * wi).toShort()
+                      ws[i] = ((ws[i].toInt() and 255) + wi).toByte()
                       local += wi
                     }
                   }
@@ -1271,12 +1383,13 @@ jobs:
               }
               count++
               lastAccept = accSum.get().toFloat() / (8f * n)
+              effN += lastAccept
               return lastAccept
             }
 
             // writes the merged result into the reference array and returns it
             fun finish(): IntArray {
-              val recip = IntArray(8 * 15 + 1)
+              val recip = IntArray(256)
               for (i in 1 until recip.size) recip[i] = 65536 / i
               val next = java.util.concurrent.atomic.AtomicInteger(0)
               val nStrips = (h + 63) / 64
@@ -1290,9 +1403,9 @@ jobs:
                     val wsum = ws[i].toInt() and 255
                     val rc = recip[wsum]
                     val j = 3 * i
-                    val r = (sum[j] * rc + 32768) shr 16
-                    val g = (sum[j + 1] * rc + 32768) shr 16
-                    val bl = (sum[j + 2] * rc + 32768) shr 16
+                    val r = ((sum[j].toInt() and 0xFFFF) * rc + 32768) shr 16
+                    val g = ((sum[j + 1].toInt() and 0xFFFF) * rc + 32768) shr 16
+                    val bl = ((sum[j + 2].toInt() and 0xFFFF) * rc + 32768) shr 16
                     ref[i] = (255 shl 24) or (Algo.c8i(r) shl 16) or (Algo.c8i(g) shl 8) or Algo.c8i(bl)
                   }
                 }
@@ -1442,6 +1555,266 @@ jobs:
                   b = yv + (b - yv) * sat + d
                   px[i] = (255 shl 24) or (Algo.c8(r) shl 16) or (Algo.c8(g) shl 8) or Algo.c8(b)
                 }
+              }
+            }
+
+            private fun median3(src: FloatArray, w: Int, h: Int): FloatArray {
+              val o = FloatArray(w * h)
+              val t = FloatArray(9)
+              for (y in 0 until h) {
+                for (x in 0 until w) {
+                  var k = 0
+                  for (dy in -1..1) {
+                    val yy = Math.min(h - 1, Math.max(0, y + dy))
+                    for (dx in -1..1) {
+                      val xx = Math.min(w - 1, Math.max(0, x + dx))
+                      t[k] = src[yy * w + xx]
+                      k++
+                    }
+                  }
+                  for (i in 1 until 9) {
+                    val v = t[i]
+                    var j = i - 1
+                    while (j >= 0 && t[j] > v) {
+                      t[j + 1] = t[j]
+                      j--
+                    }
+                    t[j + 1] = v
+                  }
+                  o[y * w + x] = t[4]
+                }
+              }
+              return o
+            }
+
+            // three box passes (close to a gaussian); a and b are scratch arrays
+            private fun smooth3(src: FloatArray, dst: FloatArray, a: FloatArray, b: FloatArray, w: Int, h: Int, r: Int) {
+              Algo.box(src, a, b, w, h, r)
+              Algo.box(a, dst, b, w, h, r)
+              Algo.box(dst, a, b, w, h, r)
+              System.arraycopy(a, 0, dst, 0, w * h)
+            }
+
+            // Night sky: the noise left after stacking is blotchy (several pixels wide), so a normal denoiser takes it for detail.
+            // The sky itself is smooth, so it is replaced by a heavily smoothed copy (luma and colour); the original is kept only where
+            // something really stands out of the local level (stars, planets, trails, buildings, edges). Run it before skyStretch.
+            fun skyDenoise(px: IntArray, w: Int, h: Int) {
+              val f = if (Math.min(w, h) >= 1200) 4 else 2
+              val lw = (w + f - 1) / f
+              val lh = (h + f - 1) / f
+              val n = lw * lh
+              val ly = FloatArray(n)
+              val lb = FloatArray(n)
+              val lr = FloatArray(n)
+              for (y in 0 until lh) {
+                for (x in 0 until lw) {
+                  var sy = 0f
+                  var sb = 0f
+                  var sr = 0f
+                  var c = 0
+                  for (dy in 0 until f) {
+                    val yy = y * f + dy
+                    if (yy >= h) break
+                    for (dx in 0 until f) {
+                      val xx = x * f + dx
+                      if (xx >= w) break
+                      val p = px[yy * w + xx]
+                      val r = ((p shr 16) and 255).toFloat()
+                      val g = ((p shr 8) and 255).toFloat()
+                      val b = (p and 255).toFloat()
+                      val yv = 0.299f * r + 0.587f * g + 0.114f * b
+                      sy += yv
+                      sb += (b - yv) * 0.564f
+                      sr += (r - yv) * 0.713f
+                      c++
+                    }
+                  }
+                  val i = y * lw + x
+                  val inv = 1f / c
+                  ly[i] = sy * inv
+                  lb[i] = sb * inv
+                  lr[i] = sr * inv
+                }
+              }
+              // level of the sky: small bright things are removed by a median, big bright things (moon, lamps) are clipped to the level
+              // found so far and the level is recomputed a few times, then everything is smoothed
+              val my = median3(ly, lw, lh)
+              val ta = FloatArray(n)
+              val tb = FloatArray(n)
+              val gy = FloatArray(n)
+              val gb = FloatArray(n)
+              val gr = FloatArray(n)
+              val cl = FloatArray(n)
+              smooth3(my, gy, ta, tb, lw, lh, 1)
+              for (it in 0 until 4) {
+                val hs = IntArray(256)
+                var cn = 0
+                var i0 = 0
+                while (i0 < n) {
+                  var bn = (Math.abs(my[i0] - gy[i0]) * 8f).toInt()
+                  if (bn > 255) bn = 255
+                  hs[bn]++
+                  cn++
+                  i0 += 3
+                }
+                var ac = 0
+                var mbn = 0
+                while (mbn < 255) {
+                  ac += hs[mbn]
+                  if (ac * 2 >= cn) break
+                  mbn++
+                }
+                val sl = Math.max(0.3f, (mbn + 0.5f) / 8f / 0.6745f)
+                for (i in 0 until n) cl[i] = Math.min(my[i], gy[i] + 4f * sl)
+                smooth3(cl, gy, ta, tb, lw, lh, 1)
+              }
+              smooth3(lb, gb, ta, tb, lw, lh, 3)
+              smooth3(lr, gr, ta, tb, lw, lh, 3)
+              val x0s = IntArray(w)
+              val x1s = IntArray(w)
+              val txs = FloatArray(w)
+              for (x in 0 until w) {
+                var fx = (x + 0.5f) / f - 0.5f
+                if (fx < 0f) fx = 0f
+                if (fx > lw - 1f) fx = lw - 1f
+                val x0 = fx.toInt()
+                x0s[x] = x0
+                x1s[x] = Math.min(lw - 1, x0 + 1)
+                txs[x] = fx - x0
+              }
+              // typical deviation of a flat sky pixel from its local level (robust, so stars do not count)
+              val hist = IntArray(256)
+              var cnt = 0
+              var ys = 0
+              while (ys < h) {
+                var fy = (ys + 0.5f) / f - 0.5f
+                if (fy < 0f) fy = 0f
+                if (fy > lh - 1f) fy = lh - 1f
+                val y0 = fy.toInt()
+                val y1 = Math.min(lh - 1, y0 + 1)
+                val ty = fy - y0
+                var xs = 0
+                while (xs < w) {
+                  val a = x0s[xs]
+                  val b = x1s[xs]
+                  val tx = txs[xs]
+                  val low = (gy[y0 * lw + a] * (1f - tx) + gy[y0 * lw + b] * tx) * (1f - ty) + (gy[y1 * lw + a] * (1f - tx) + gy[y1 * lw + b] * tx) * ty
+                  val p = px[ys * w + xs]
+                  val yv = 0.299f * ((p shr 16) and 255) + 0.587f * ((p shr 8) and 255) + 0.114f * (p and 255)
+                  var bin = (Math.abs(yv - low) * 4f).toInt()
+                  if (bin > 255) bin = 255
+                  hist[bin]++
+                  cnt++
+                  xs += 7
+                }
+                ys += 7
+              }
+              var acc = 0
+              var mb = 0
+              while (mb < 255) {
+                acc += hist[mb]
+                if (acc * 2 >= cnt) break
+                mb++
+              }
+              val sigD = Math.max(0.5f, (mb + 0.5f) / 4f / 0.6745f)
+              val lo = 3.2f * sigD
+              val hi = 5.8f * sigD
+              val keep = 0.12f
+              // work in strips; the object mask is grown by 2 pixels so a star keeps its whole soft profile
+              val hh = 3
+              val sh = 64
+              val bufN = (sh + 2 * hh) * w
+              val mBuf = FloatArray(bufN)
+              val rMax = FloatArray(bufN)
+              var y0s = 0
+              while (y0s < h) {
+                val y1s = Math.min(h, y0s + sh)
+                val ra = Math.max(0, y0s - hh)
+                val rb = Math.min(h, y1s + hh)
+                val rows = rb - ra
+                for (r in 0 until rows) {
+                  val y = ra + r
+                  var fy = (y + 0.5f) / f - 0.5f
+                  if (fy < 0f) fy = 0f
+                  if (fy > lh - 1f) fy = lh - 1f
+                  val y0 = fy.toInt()
+                  val y1 = Math.min(lh - 1, y0 + 1)
+                  val ty = fy - y0
+                  val r0 = y0 * lw
+                  val r1 = y1 * lw
+                  for (x in 0 until w) {
+                    val a = x0s[x]
+                    val b = x1s[x]
+                    val tx = txs[x]
+                    val lowY = gy[r0 + a] * ((1f - tx) * (1f - ty)) + gy[r0 + b] * (tx * (1f - ty)) + gy[r1 + a] * ((1f - tx) * ty) + gy[r1 + b] * (tx * ty)
+                    val p = px[y * w + x]
+                    val yv = 0.299f * ((p shr 16) and 255) + 0.587f * ((p shr 8) and 255) + 0.114f * (p and 255)
+                    val d = yv - lowY
+                    val ad = if (d < 0f) -d else d
+                    var t = (ad - lo) / (hi - lo)
+                    if (t < 0f) t = 0f else if (t > 1f) t = 1f
+                    mBuf[r * w + x] = t * t * (3f - 2f * t)
+                  }
+                }
+                for (r in 0 until rows) {
+                  val o = r * w
+                  for (x in 0 until w) {
+                    var mx = 0f
+                    val xa = Math.max(0, x - 2)
+                    val xb = Math.min(w - 1, x + 2)
+                    for (xx in xa..xb) {
+                      val v = mBuf[o + xx]
+                      if (v > mx) mx = v
+                    }
+                    rMax[o + x] = mx
+                  }
+                }
+                for (y in y0s until y1s) {
+                  var fy = (y + 0.5f) / f - 0.5f
+                  if (fy < 0f) fy = 0f
+                  if (fy > lh - 1f) fy = lh - 1f
+                  val y0 = fy.toInt()
+                  val y1 = Math.min(lh - 1, y0 + 1)
+                  val ty = fy - y0
+                  val r0 = y0 * lw
+                  val r1 = y1 * lw
+                  val rr = y - ra
+                  val ka = Math.max(0, rr - 2)
+                  val kb = Math.min(rows - 1, rr + 2)
+                  for (x in 0 until w) {
+                    var m = 0f
+                    for (k in ka..kb) {
+                      val v = rMax[k * w + x]
+                      if (v > m) m = v
+                    }
+                    val a = x0s[x]
+                    val b = x1s[x]
+                    val tx = txs[x]
+                    val wa = (1f - tx) * (1f - ty)
+                    val wb = tx * (1f - ty)
+                    val wc = (1f - tx) * ty
+                    val wd = tx * ty
+                    val lowY = gy[r0 + a] * wa + gy[r0 + b] * wb + gy[r1 + a] * wc + gy[r1 + b] * wd
+                    val lowB = gb[r0 + a] * wa + gb[r0 + b] * wb + gb[r1 + a] * wc + gb[r1 + b] * wd
+                    val lowR = gr[r0 + a] * wa + gr[r0 + b] * wb + gr[r1 + a] * wc + gr[r1 + b] * wd
+                    val p = px[y * w + x]
+                    val r = ((p shr 16) and 255).toFloat()
+                    val g = ((p shr 8) and 255).toFloat()
+                    val bl = (p and 255).toFloat()
+                    val yv = 0.299f * r + 0.587f * g + 0.114f * bl
+                    val cb = (bl - yv) * 0.564f
+                    val cr = (r - yv) * 0.713f
+                    val d = yv - lowY
+                    val yo = lowY + d * (m + keep * (1f - m))
+                    val cbo = lowB + (cb - lowB) * m
+                    val cro = lowR + (cr - lowR) * m
+                    val ro = yo + cro / 0.713f
+                    val bo = yo + cbo / 0.564f
+                    val go = (yo - 0.299f * ro - 0.114f * bo) / 0.587f
+                    px[y * w + x] = (255 shl 24) or (Algo.c8(ro) shl 16) or (Algo.c8(go) shl 8) or Algo.c8(bo)
+                  }
+                }
+                y0s = y1s
               }
             }
 
@@ -1615,6 +1988,1299 @@ jobs:
             }
           }
           KT_PLAN
+          cat > app/src/main/java/com/rupom/procam/Portrait.kt <<'KT_PORTRAIT'
+          package com.rupom.procam
+
+          // Portrait: natural background blur from a person mask.
+          // Pure Kotlin (no Android classes) so it can be measured on a PC. The app hands it the finished photo, the raw
+          // person mask (reduced size) and the face boxes; it blurs the background in place.
+          object Portrait {
+            // f wheel: index 0 = Auto, then real f-numbers (1.4 = most blur)
+            val fNames = arrayOf("Auto", "f/1.4", "f/2", "f/2.8", "f/4", "f/5.6", "f/8", "f/11", "f/16")
+            val fNum = floatArrayOf(0f, 1.4f, 2f, 2.8f, 4f, 5.6f, 8f, 11f, 16f)
+
+            private fun ss(a: Float, b: Float, x: Float): Float {
+              var t = (x - a) / (b - a)
+              if (t < 0f) t = 0f else if (t > 1f) t = 1f
+              return t * t * (3f - 2f * t)
+            }
+
+            private fun c8(v: Float): Int = if (v < 0f) 0 else if (v > 254.5f) 255 else (v + 0.5f).toInt()
+
+            // how big the subject is in the frame: 0 = far away / full body, 1 = close-up
+            fun sizeFactor(faceH: Float, longSide: Float, areaFrac: Float): Float {
+              return if (faceH > 0f) ((faceH / longSide - 0.05f) / 0.25f).coerceIn(0f, 1f)
+              else ((areaFrac - 0.05f) / 0.40f).coerceIn(0f, 1f)
+            }
+
+            // blur radius of a far background as a fraction of the long side.
+            // Auto follows the framing (close subject = more blur, full body = little). A chosen f-number scales it as f/2 -> 1x and
+            // keeps a good part of its effect for any framing, so the wheel always does something visible.
+            fun radiusFrac(fIdx: Int, size: Float, zoom: Float): Float {
+              val base = 0.024f
+              val zf = Math.pow((zoom / 1.5f).coerceIn(0.7f, 2.2f).toDouble(), 0.45).toFloat()
+              val r = if (fIdx <= 0) base * (0.22f + 0.78f * size) * zf
+              else base * (0.5f + 0.5f * size) * zf * (2f / fNum[fIdx.coerceAtMost(fNum.size - 1)])
+              return r.coerceIn(0.0025f, 0.045f)
+            }
+
+            // run body(0 until n) on a few threads
+            private fun parFor(n: Int, body: (Int) -> Unit) {
+              val th = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors()))
+              if (th == 1 || n < 8) {
+                for (i in 0 until n) body(i)
+                return
+              }
+              val next = java.util.concurrent.atomic.AtomicInteger(0)
+              val err = arrayOfNulls<Throwable>(1)
+              val ts = Array(th) {
+                Thread {
+                  try {
+                    while (true) {
+                      val i = next.getAndIncrement()
+                      if (i >= n) break
+                      body(i)
+                    }
+                  } catch (e: Throwable) {
+                    err[0] = e
+                  }
+                }
+              }
+              for (t in ts) t.start()
+              for (t in ts) t.join()
+              val e = err[0]
+              if (e != null) throw e
+            }
+
+            // box average of the source reduced to lw x lh
+            private fun downscale(px: IntArray, w: Int, h: Int, lw: Int, lh: Int): IntArray {
+              val out = IntArray(lw * lh)
+              for (y in 0 until lh) {
+                val ya = (y.toLong() * h / lh).toInt()
+                val yb = Math.max(ya + 1, ((y + 1).toLong() * h / lh).toInt())
+                for (x in 0 until lw) {
+                  val xa = (x.toLong() * w / lw).toInt()
+                  val xb = Math.max(xa + 1, ((x + 1).toLong() * w / lw).toInt())
+                  var r = 0
+                  var g = 0
+                  var b = 0
+                  for (yy in ya until yb) {
+                    val row = yy * w
+                    for (xx in xa until xb) {
+                      val p = px[row + xx]
+                      r += (p shr 16) and 255
+                      g += (p shr 8) and 255
+                      b += p and 255
+                    }
+                  }
+                  val c = (yb - ya) * (xb - xa)
+                  out[y * lw + x] = (255 shl 24) or ((r / c) shl 16) or ((g / c) shl 8) or (b / c)
+                }
+              }
+              return out
+            }
+
+            private fun guided(g: FloatArray, p: FloatArray, w: Int, h: Int, r: Int, eps: Float): FloatArray {
+              val n = w * h
+              val t = FloatArray(n)
+              val tmp = FloatArray(n)
+              val mI = FloatArray(n)
+              val mP = FloatArray(n)
+              val mII = FloatArray(n)
+              val mIP = FloatArray(n)
+              Algo.box(g, mI, t, w, h, r)
+              Algo.box(p, mP, t, w, h, r)
+              for (i in 0 until n) tmp[i] = g[i] * g[i]
+              Algo.box(tmp, mII, t, w, h, r)
+              for (i in 0 until n) tmp[i] = g[i] * p[i]
+              Algo.box(tmp, mIP, t, w, h, r)
+              val ca = FloatArray(n)
+              val cb = FloatArray(n)
+              for (i in 0 until n) {
+                val v = mII[i] - mI[i] * mI[i]
+                val c = mIP[i] - mI[i] * mP[i]
+                val a = c / (v + eps)
+                ca[i] = a
+                cb[i] = mP[i] - a * mI[i]
+              }
+              Algo.box(ca, mI, t, w, h, r)
+              Algo.box(cb, mP, t, w, h, r)
+              val out = FloatArray(n)
+              for (i in 0 until n) out[i] = mI[i] * g[i] + mP[i]
+              return out
+            }
+
+            // 4-connected components of (a > thr) [above = true] or (a <= thr). lab = ids from 1, area[id]. Returns the count.
+            private fun label(a: FloatArray, w: Int, h: Int, thr: Float, above: Boolean, lab: IntArray, q: IntArray, area: IntArray): Int {
+              val n = w * h
+              java.util.Arrays.fill(lab, 0)
+              var cnt = 0
+              for (s in 0 until n) {
+                if (lab[s] != 0) continue
+                if ((a[s] > thr) != above) continue
+                cnt++
+                if (cnt >= area.size) break
+                var head = 0
+                var tail = 0
+                q[tail++] = s
+                lab[s] = cnt
+                while (head < tail) {
+                  val i = q[head++]
+                  val x = i % w
+                  if (x > 0) {
+                    val j = i - 1
+                    if (lab[j] == 0 && (a[j] > thr) == above) { lab[j] = cnt; q[tail++] = j }
+                  }
+                  if (x < w - 1) {
+                    val j = i + 1
+                    if (lab[j] == 0 && (a[j] > thr) == above) { lab[j] = cnt; q[tail++] = j }
+                  }
+                  if (i >= w) {
+                    val j = i - w
+                    if (lab[j] == 0 && (a[j] > thr) == above) { lab[j] = cnt; q[tail++] = j }
+                  }
+                  if (i < n - w) {
+                    val j = i + w
+                    if (lab[j] == 0 && (a[j] > thr) == above) { lab[j] = cnt; q[tail++] = j }
+                  }
+                }
+                area[cnt] = tail
+              }
+              return cnt
+            }
+
+            // drop stray blobs (keep the person and anything of similar size) and fill small holes inside the subject
+            private fun cleanMask(a: FloatArray, w: Int, h: Int, facePts: IntArray) {
+              val n = w * h
+              val lab = IntArray(n)
+              val q = IntArray(n)
+              val area = IntArray(n / 2 + 2)
+              // holes: background pieces that do not touch the border and are small
+              val nb = label(a, w, h, 0.5f, false, lab, q, area)
+              if (nb > 0) {
+                val border = BooleanArray(nb + 1)
+                for (x in 0 until w) { border[lab[x]] = true; border[lab[(h - 1) * w + x]] = true }
+                for (y in 0 until h) { border[lab[y * w]] = true; border[lab[y * w + w - 1]] = true }
+                val maxHole = (0.004f * n).toInt()
+                for (i in 0 until n) {
+                  val l = lab[i]
+                  if (l > 0 && !border[l] && area[l] <= maxHole) a[i] = 1f
+                }
+              }
+              // subject pieces
+              val ns = label(a, w, h, 0.5f, true, lab, q, area)
+              if (ns <= 1) return
+              var mx = 0
+              for (k in 1..ns) if (area[k] > mx) mx = area[k]
+              val keep = BooleanArray(ns + 1)
+              for (k in 1..ns) if (area[k] >= 0.18f * mx) keep[k] = true
+              for (c in facePts) if (c in 0 until n && lab[c] > 0) keep[lab[c]] = true
+              val rem = FloatArray(n)
+              var any = false
+              for (i in 0 until n) {
+                val l = lab[i]
+                if (l > 0 && !keep[l]) { rem[i] = 1f; any = true }
+              }
+              if (!any) return
+              val t = FloatArray(n)
+              val d = FloatArray(n)
+              Algo.box(rem, d, t, w, h, 3)
+              for (i in 0 until n) {
+                if (rem[i] > 0f) a[i] = 0f
+                else if (d[i] > 0.02f) a[i] *= 1f - Math.min(1f, d[i] * 3f)
+              }
+            }
+
+            // blurred copy of the picture with the subject taken out (normalised box blur), used as the source for big blurs
+            private fun backdrop(sp: IntArray, wgt: FloatArray, w: Int, h: Int, r: Int): IntArray {
+              val n = w * h
+              val t = FloatArray(n)
+              val tmp = FloatArray(n)
+              val bw = FloatArray(n)
+              Algo.box(wgt, bw, t, w, h, r)
+              val ch = Array(3) { FloatArray(n) }
+              for (c in 0 until 3) {
+                val sh = 16 - 8 * c
+                for (i in 0 until n) tmp[i] = ((sp[i] shr sh) and 255) * wgt[i]
+                Algo.box(tmp, ch[c], t, w, h, r)
+              }
+              val out = IntArray(n)
+              for (i in 0 until n) {
+                if (bw[i] < 0.03f) {
+                  out[i] = sp[i]
+                } else {
+                  val k = 1f / bw[i]
+                  out[i] = (255 shl 24) or (c8(ch[0][i] * k) shl 16) or (c8(ch[1][i] * k) shl 8) or c8(ch[2][i] * k)
+                }
+              }
+              return out
+            }
+
+            // returns false when there is no person in the mask
+            // px: finished photo (changed in place), raw: person confidence at lw x lh, faces: l,t,r,b boxes in px coordinates
+            fun render(px: IntArray, w: Int, h: Int, raw: FloatArray, lw: Int, lh: Int, faces: IntArray, fIdx: Int, zoom: Float): Boolean {
+              val n = lw * lh
+              val L = Math.max(lw, lh).toFloat()
+              val s1 = lw.toFloat() / w
+              val a = raw.copyOf()
+              var cnt = 0
+              for (i in 0 until n) if (a[i] > 0.5f) cnt++
+              if (cnt < 0.03f * n) return false
+              val sp = downscale(px, w, h, lw, lh)
+
+              // 1) faces are always part of the subject
+              var faceH = 0f
+              val fpts = ArrayList<Int>()
+              for (f in 0 until faces.size / 4) {
+                val fl = faces[4 * f]
+                val ft = faces[4 * f + 1]
+                val fr = faces[4 * f + 2]
+                val fb = faces[4 * f + 3]
+                val fh = (fb - ft).toFloat()
+                if (fh > faceH) faceH = fh
+                val cx = (fl + fr) / 2f * s1
+                val cy = ((ft + fb) / 2f - fh * 0.04f) * s1
+                val rx = (fr - fl) * 0.55f * s1
+                val ry = fh * 0.62f * s1
+                if (rx < 2f || ry < 2f) continue
+                // the middle of the face is always the subject; the ring around it only where the segmenter already leans that way
+                // (so no patch of background next to the ears is kept sharp)
+                for (y in Math.max(0, (cy - ry).toInt())..Math.min(lh - 1, (cy + ry).toInt())) {
+                  val dy = (y - cy) / ry
+                  for (x in Math.max(0, (cx - rx).toInt())..Math.min(lw - 1, (cx + rx).toInt())) {
+                    val dx = (x - cx) / rx
+                    val e = dx * dx + dy * dy
+                    val i = y * lw + x
+                    if (e < 1f && a[i] < 0.95f && (e < 0.64f || a[i] > 0.25f)) a[i] = 0.95f
+                  }
+                }
+                val ci = cy.toInt().coerceIn(0, lh - 1) * lw + cx.toInt().coerceIn(0, lw - 1)
+                fpts.add(ci)
+              }
+
+              // 2) snap the soft mask to the real edges, but never let it grow into clearly-background areas (no leaks)
+              val a0 = a.copyOf()
+              val gi = FloatArray(n)
+              for (i in 0 until n) {
+                val p = sp[i]
+                gi[i] = (((p shr 16) and 255) * 77 + ((p shr 8) and 255) * 151 + (p and 255) * 28) / 65280f
+              }
+              var q = guided(gi, a, lw, lh, Math.max(3, lw / 160), 0.0015f)
+              q = guided(gi, q, lw, lh, Math.max(2, lw / 300), 0.0008f)
+              for (i in 0 until n) {
+                var v = q[i]
+                val lo = a0[i] - 0.5f
+                val hi = a0[i] + 0.5f
+                if (v < lo) v = lo else if (v > hi) v = hi
+                a[i] = ss(0.42f, 0.80f, v)
+              }
+              cleanMask(a, lw, lh, fpts.toIntArray())
+
+              // 3) the subject: size in the frame, and where the feet are (ground at the feet stays sharp)
+              var area = 0
+              var top = lh
+              var bot = -1
+              for (y in 0 until lh) for (x in 0 until lw) if (a[y * lw + x] > 0.5f) {
+                area++
+                if (y < top) top = y
+                if (y > bot) bot = y
+              }
+              if (area < 0.02f * n) return false
+              val subjH = bot - top + 1
+              val size = sizeFactor(faceH, Math.max(w, h).toFloat(), area.toFloat() / n)
+              val rInf = radiusFrac(fIdx, size, zoom) * L
+              var hasFeet = bot < lh - 1 - (0.02f * L).toInt() && subjH > 0.40f * L
+              var fxl = lw
+              var fxr = -1
+              if (hasFeet) {
+                val y0 = Math.max(top, bot - (0.10f * subjH).toInt())
+                for (y in y0..bot) for (x in 0 until lw) if (a[y * lw + x] > 0.5f) {
+                  if (x < fxl) fxl = x
+                  if (x > fxr) fxr = x
+                }
+                if (fxr < fxl) hasFeet = false
+              }
+
+              // 4) distance from the subject (chamfer 3-4)
+              val inf = 1_000_000
+              val ds = IntArray(n)
+              for (i in 0 until n) ds[i] = if (a[i] > 0.5f) 0 else inf
+              for (y in 0 until lh) {
+                for (x in 0 until lw) {
+                  val i = y * lw + x
+                  var v = ds[i]
+                  if (x > 0) v = Math.min(v, ds[i - 1] + 3)
+                  if (y > 0) {
+                    v = Math.min(v, ds[i - lw] + 3)
+                    if (x > 0) v = Math.min(v, ds[i - lw - 1] + 4)
+                    if (x < lw - 1) v = Math.min(v, ds[i - lw + 1] + 4)
+                  }
+                  ds[i] = v
+                }
+              }
+              for (y in lh - 1 downTo 0) {
+                for (x in lw - 1 downTo 0) {
+                  val i = y * lw + x
+                  var v = ds[i]
+                  if (x < lw - 1) v = Math.min(v, ds[i + 1] + 3)
+                  if (y < lh - 1) {
+                    v = Math.min(v, ds[i + lw] + 3)
+                    if (x < lw - 1) v = Math.min(v, ds[i + lw + 1] + 4)
+                    if (x > 0) v = Math.min(v, ds[i + lw - 1] + 4)
+                  }
+                  ds[i] = v
+                }
+              }
+
+              // 5) blur radius per pixel: grows with the distance from the subject; the ground around the feet stays sharp
+              val far = 0.09f * L
+              val rd = FloatArray(n)
+              for (y in 0 until lh) {
+                val lowW = if (hasFeet) ss(bot - 0.14f * L, bot - 0.01f * L, y.toFloat()) else 0f
+                val rg = if (hasFeet) Math.min(1f, Math.abs(y - bot) / (0.30f * L)) else 0f
+                for (x in 0 until lw) {
+                  val i = y * lw + x
+                  if (a[i] >= 0.98f) continue
+                  val dn = Math.min(1f, (ds[i] / 3f) / far)
+                  val u = 0.45f + 0.55f * (dn * dn * (3f - 2f * dn))
+                  var fac = u
+                  if (lowW > 0f) {
+                    val dx = if (x < fxl) fxl - x else if (x > fxr) x - fxr else 0
+                    val gf = lowW * (1f - ss(0.04f * L, 0.30f * L, dx.toFloat()))
+                    fac = (1f - gf) * u + gf * rg
+                  }
+                  rd[i] = rInf * fac
+                }
+              }
+
+              // 6) disc (bokeh) blur of the background only. The taps read from pre-blurred copies (bigger blur = coarser copy), so a
+              //    modest number of taps gives a smooth result without grain or stripes.
+              val wgt = FloatArray(n)
+              for (i in 0 until n) {
+                val v = 1f - ss(0.05f, 0.45f, a[i])
+                wgt[i] = v * v
+              }
+              val lv = arrayOfNulls<IntArray>(4)
+              lv[0] = sp
+              lv[1] = backdrop(sp, wgt, lw, lh, 2)
+              lv[2] = backdrop(sp, wgt, lw, lh, 5)
+              lv[3] = backdrop(sp, wgt, lw, lh, 10)
+              val ns = 56
+              val vx = FloatArray(ns)
+              val vy = FloatArray(ns)
+              val vr = FloatArray(ns)
+              for (k in 0 until ns) {
+                val rr = Math.sqrt((k + 0.5) / ns).toFloat()
+                val th = (k * 2.399963).toFloat()
+                vx[k] = rr * Math.cos(th.toDouble()).toFloat()
+                vy[k] = rr * Math.sin(th.toDouble()).toFloat()
+                vr[k] = rr
+              }
+              val sqrtNs = Math.sqrt(ns.toDouble()).toFloat()
+              val plate = IntArray(n)
+              parFor(lh) { y ->
+                for (x in 0 until lw) {
+                  val i = y * lw + x
+                  val rad = rd[i]
+                  if (rad < 0.8f) {
+                    plate[i] = sp[i]
+                    continue
+                  }
+                  val spacing = rad * 1.77f / sqrtNs
+                  val src = lv[if (spacing < 1.7f) 0 else if (spacing < 3.5f) 1 else if (spacing < 6.5f) 2 else 3]!!
+                  // interleaved gradient noise: neighbouring pixels get well-spread rotations
+                  val t0 = 0.06711056f * x + 0.00583715f * y
+                  val t1 = (t0 - Math.floor(t0.toDouble()).toFloat()) * 52.9829189f
+                  val ign = t1 - Math.floor(t1.toDouble()).toFloat()
+                  val ang = ign * 6.2831853f
+                  val cs = Math.cos(ang.toDouble()).toFloat()
+                  val sn = Math.sin(ang.toDouble()).toFloat()
+                  var sr = 0f
+                  var sg = 0f
+                  var sb = 0f
+                  var sw = 0f
+                  for (k in 0 until ns) {
+                    val ox = (vx[k] * cs - vy[k] * sn) * rad
+                    val oy = (vx[k] * sn + vy[k] * cs) * rad
+                    val sx = (x + ox + 0.5f).toInt().coerceIn(0, lw - 1)
+                    val sy = (y + oy + 0.5f).toInt().coerceIn(0, lh - 1)
+                    val j = sy * lw + sx
+                    if (a[j] > 0.3f) continue
+                    val p = src[j]
+                    val pr = (p shr 16) and 255
+                    val pg = (p shr 8) and 255
+                    val pb = p and 255
+                    val l = (pr * 77 + pg * 151 + pb * 28) shr 8
+                    var wt = 0.9f + 0.3f * vr[k]
+                    if (l > 215) wt *= 1f + 3.5f * (l - 215) / 40f
+                    sr += pr * wt
+                    sg += pg * wt
+                    sb += pb * wt
+                    sw += wt
+                  }
+                  plate[i] = if (sw > 0f) (255 shl 24) or (c8(sr / sw) shl 16) or (c8(sg / sw) shl 8) or c8(sb / sw) else lv[3]!![i]
+                }
+              }
+              // a light smoothing of the blurred area (subject colours kept out), so no sampling pattern is left
+              val plate2 = plate.copyOf()
+              parFor(lh) { y ->
+                for (x in 0 until lw) {
+                  val i = y * lw + x
+                  if (rd[i] < 2f) continue
+                  var sr = 0f
+                  var sg = 0f
+                  var sb = 0f
+                  var sw = 0f
+                  for (dy in -1..1) {
+                    val yy = (y + dy).coerceIn(0, lh - 1)
+                    for (dx in -1..1) {
+                      val xx = (x + dx).coerceIn(0, lw - 1)
+                      val j = yy * lw + xx
+                      val k = (if (dx == 0) 2f else 1f) * (if (dy == 0) 2f else 1f) * wgt[j]
+                      val p = plate[j]
+                      sr += ((p shr 16) and 255) * k
+                      sg += ((p shr 8) and 255) * k
+                      sb += (p and 255) * k
+                      sw += k
+                    }
+                  }
+                  if (sw > 0.05f) plate2[i] = (255 shl 24) or (c8(sr / sw) shl 16) or (c8(sg / sw) shl 8) or c8(sb / sw)
+                }
+              }
+
+              // 7) colour of the subject just inside its edge: edge pixels take some of it, so no background colour rims remain
+              val fw = FloatArray(n)
+              for (i in 0 until n) fw[i] = a[i] * a[i]
+              val tb = FloatArray(n)
+              val tmp = FloatArray(n)
+              val bw = FloatArray(n)
+              Algo.box(fw, bw, tb, lw, lh, 2)
+              val fcol = Array(3) { FloatArray(n) }
+              for (c in 0 until 3) {
+                val sh = 16 - 8 * c
+                for (i in 0 until n) tmp[i] = ((sp[i] shr sh) and 255) * fw[i]
+                Algo.box(tmp, fcol[c], tb, lw, lh, 2)
+              }
+              val fs = IntArray(n)
+              for (i in 0 until n) {
+                if (bw[i] < 0.02f) {
+                  fs[i] = sp[i]
+                } else {
+                  val k = 1f / bw[i]
+                  fs[i] = (255 shl 24) or (c8(fcol[0][i] * k) shl 16) or (c8(fcol[1][i] * k) shl 8) or c8(fcol[2][i] * k)
+                }
+              }
+
+              // 8) composite at full size: sharp subject, smooth blurred background, a little grain that matches the photo
+              parFor(h) { y ->
+                val fy = ((y + 0.5f) * lh / h - 0.5f).coerceIn(0f, lh - 1f)
+                val y0 = fy.toInt()
+                val y1 = Math.min(lh - 1, y0 + 1)
+                val ty = fy - y0
+                for (x in 0 until w) {
+                  val fx = ((x + 0.5f) * lw / w - 0.5f).coerceIn(0f, lw - 1f)
+                  val x0 = fx.toInt()
+                  val x1 = Math.min(lw - 1, x0 + 1)
+                  val tx = fx - x0
+                  val w00 = (1f - tx) * (1f - ty)
+                  val w10 = tx * (1f - ty)
+                  val w01 = (1f - tx) * ty
+                  val w11 = tx * ty
+                  val i00 = y0 * lw + x0
+                  val i10 = y0 * lw + x1
+                  val i01 = y1 * lw + x0
+                  val i11 = y1 * lw + x1
+                  val al = a[i00] * w00 + a[i10] * w10 + a[i01] * w01 + a[i11] * w11
+                  if (al < 0.995f) {
+                    val i = y * w + x
+                    val p = px[i]
+                    val inv = 1f - al
+                    var pr = 0f
+                    var pg = 0f
+                    var pb = 0f
+                    var qq = plate2[i00]
+                    pr += ((qq shr 16) and 255) * w00; pg += ((qq shr 8) and 255) * w00; pb += (qq and 255) * w00
+                    qq = plate2[i10]
+                    pr += ((qq shr 16) and 255) * w10; pg += ((qq shr 8) and 255) * w10; pb += (qq and 255) * w10
+                    qq = plate2[i01]
+                    pr += ((qq shr 16) and 255) * w01; pg += ((qq shr 8) and 255) * w01; pb += (qq and 255) * w01
+                    qq = plate2[i11]
+                    pr += ((qq shr 16) and 255) * w11; pg += ((qq shr 8) and 255) * w11; pb += (qq and 255) * w11
+                    var cr = ((p shr 16) and 255).toFloat()
+                    var cg = ((p shr 8) and 255).toFloat()
+                    var cb = (p and 255).toFloat()
+                    if (al > 0.02f) {
+                      var fr = 0f
+                      var fg = 0f
+                      var fb = 0f
+                      qq = fs[i00]
+                      fr += ((qq shr 16) and 255) * w00; fg += ((qq shr 8) and 255) * w00; fb += (qq and 255) * w00
+                      qq = fs[i10]
+                      fr += ((qq shr 16) and 255) * w10; fg += ((qq shr 8) and 255) * w10; fb += (qq and 255) * w10
+                      qq = fs[i01]
+                      fr += ((qq shr 16) and 255) * w01; fg += ((qq shr 8) and 255) * w01; fb += (qq and 255) * w01
+                      qq = fs[i11]
+                      fr += ((qq shr 16) and 255) * w11; fg += ((qq shr 8) and 255) * w11; fb += (qq and 255) * w11
+                      // in the edge band a pixel that does not look like the subject next to it is background showing through:
+                      // it is replaced by the subject colour (so no sharp specks of sky or leaves stay on the outline)
+                      val dr = cr - fr
+                      val dg = cg - fg
+                      val db = cb - fb
+                      val wsub = Math.exp((-(dr * dr + dg * dg + db * db) * (1f / 2450f)).toDouble()).toFloat()
+                      val kd = (1f - wsub) * Math.min(1f, inv * 4f)
+                      cr += (fr - cr) * kd
+                      cg += (fg - cg) * kd
+                      cb += (fb - cb) * kd
+                    }
+                    var hh = x * 374761393 + y * 668265263
+                    hh = (hh xor (hh ushr 13)) * 1274126177
+                    hh = hh xor (hh ushr 16)
+                    var h2 = hh * 668265263 + 374761393
+                    h2 = (h2 xor (h2 ushr 15)) * 2246822519L.toInt()
+                    h2 = h2 xor (h2 ushr 13)
+                    val gr = (((hh and 1023) + (h2 and 1023)) * (1f / 1023f) - 1f) * 1.8f * inv
+                    val r = c8(cr * al + pr * inv + gr)
+                    val g = c8(cg * al + pg * inv + gr)
+                    val b = c8(cb * al + pb * inv + gr)
+                    px[i] = (255 shl 24) or (r shl 16) or (g shl 8) or b
+                  }
+                }
+              }
+              return true
+            }
+          }
+          KT_PORTRAIT
+          cat > app/src/main/java/com/rupom/procam/Hdr.kt <<'KT_HDR'
+          package com.rupom.procam
+
+          // ===== Pro HDR: capture sequence and ghost-aware exposure fusion of the bracket (pure Kotlin, no Android APIs) =====
+          // Frames 0 until nBase use the base exposure (merged like Enhanced: detail, low noise); the rest is the bracket, dark to bright.
+          // manual = false: the camera's own exposure is used and ev[] only holds the wanted compensation in stops.
+          class HdrSeq(val expNs: LongArray, val iso: IntArray, val ev: FloatArray, val nBase: Int, val manual: Boolean)
+
+          object Hdr {
+            // how much of the fusion is applied (1 = all of it): darkening of highlights / lifting of shadows. Below 1 keeps the result natural.
+            var mixHi = 0.6f
+            var mixLo = 0.85f
+            var dbg: ArrayList<FloatArray>? = null
+            var tlog: StringBuilder? = null
+            private var tl = 0L
+            private fun lap(name: String) {
+              val t = System.nanoTime()
+              tlog?.append(name)?.append(' ')?.append((t - tl) / 1000000)?.append(" ms; ")
+              tl = t
+            }
+
+            private fun log2(x: Double): Double = Math.log(x) / Math.log(2.0)
+
+            fun sequence(
+              aeNs: Long, aeIso: Int, omega: Float, hasOis: Boolean, isoLo: Int, isoHi: Int, tLo: Long, tHi: Long,
+              manualOk: Boolean, evMin: Float, evMax: Float, nBase: Int
+            ): HdrSeq {
+              val offs = floatArrayOf(-2f, -1f, 1f, 2f)
+              val n = nBase + offs.size
+              val expNs = LongArray(n)
+              val iso = IntArray(n)
+              val ev = FloatArray(n)
+              val bp = Plan.enhanced(aeNs, aeIso, omega, hasOis, 0f, isoLo, isoHi, tLo, tHi, manualOk)
+              if (!bp.manual) {
+                for (k in offs.indices) ev[nBase + k] = Math.max(evMin, Math.min(evMax, offs[k]))
+                return HdrSeq(expNs, iso, ev, nBase, false)
+              }
+              val t0 = bp.expNs
+              val iso0 = bp.iso
+              val e0 = t0.toDouble() * iso0.toDouble()
+              for (i in 0 until nBase) {
+                expNs[i] = t0
+                iso[i] = iso0
+              }
+              // longest exposure a brighter frame may use: only a little more than the base one (hand shake), the rest comes from ISO
+              val cap = if (hasOis) 125_000_000L else 66_000_000L
+              val tMaxBright = Math.min(tHi, Math.max(t0, Math.min(2L * t0, cap)))
+              for (k in offs.indices) {
+                val want = offs[k].toDouble()
+                val e = e0 * Math.pow(2.0, want)
+                var t: Long
+                if (want < 0.0) {
+                  // darker: shorter exposure (less blur), same ISO while the shutter can go that short
+                  t = Math.min(t0, Math.max(tLo, (t0.toDouble() * Math.pow(2.0, want)).toLong()))
+                } else {
+                  t = Math.min((t0.toDouble() * Math.pow(2.0, want)).toLong(), tMaxBright)
+                  val fs = Plan.flickerSafe(t)
+                  if (fs >= t0 && fs >= tLo) t = fs
+                }
+                var s = Math.round(e / t.toDouble()).toInt()
+                if (s < isoLo) s = isoLo
+                if (s > isoHi) s = isoHi
+                expNs[nBase + k] = t
+                iso[nBase + k] = s
+                ev[nBase + k] = log2(t.toDouble() * s.toDouble() / e0).toFloat()
+              }
+              return HdrSeq(expNs, iso, ev, nBase, true)
+            }
+
+            // ---------- small helpers ----------
+            // area-average downscale of a picture, any ratio
+            fun resizeBox(src: IntArray, w: Int, h: Int, dw: Int, dh: Int): IntArray {
+              val out = IntArray(dw * dh)
+              val sx = w.toFloat() / dw
+              val sy = h.toFloat() / dh
+              val acc = FloatArray(3 * dw)
+              val inv = 1f / (sx * sy)
+              for (dy in 0 until dh) {
+                java.util.Arrays.fill(acc, 0f)
+                val y0 = dy * sy
+                val y1 = Math.min(h.toFloat(), y0 + sy)
+                var yy = y0.toInt()
+                while (yy < h && yy < y1) {
+                  val wy = Math.min((yy + 1).toFloat(), y1) - Math.max(yy.toFloat(), y0)
+                  if (wy > 0f) {
+                    val r = yy * w
+                    for (dx in 0 until dw) {
+                      val x0 = dx * sx
+                      val x1 = Math.min(w.toFloat(), x0 + sx)
+                      var xx = x0.toInt()
+                      var sr = 0f
+                      var sg = 0f
+                      var sb = 0f
+                      while (xx < w && xx < x1) {
+                        val wx = Math.min((xx + 1).toFloat(), x1) - Math.max(xx.toFloat(), x0)
+                        if (wx > 0f) {
+                          val p = src[r + xx]
+                          sr += wx * ((p shr 16) and 255)
+                          sg += wx * ((p shr 8) and 255)
+                          sb += wx * (p and 255)
+                        }
+                        xx++
+                      }
+                      acc[3 * dx] += wy * sr
+                      acc[3 * dx + 1] += wy * sg
+                      acc[3 * dx + 2] += wy * sb
+                    }
+                  }
+                  yy++
+                }
+                for (dx in 0 until dw) {
+                  out[dy * dw + dx] = (255 shl 24) or (Algo.c8i((acc[3 * dx] * inv + 0.5f).toInt()) shl 16) or
+                    (Algo.c8i((acc[3 * dx + 1] * inv + 0.5f).toInt()) shl 8) or Algo.c8i((acc[3 * dx + 2] * inv + 0.5f).toInt())
+                }
+              }
+              return out
+            }
+
+            // moving-average blur (radius r, edges use the pixels that exist), in place
+            private fun box(a: FloatArray, w: Int, h: Int, r: Int, tmp: FloatArray) {
+              for (y in 0 until h) {
+                val o = y * w
+                var s = 0f
+                var c = 0
+                for (x in 0..Math.min(r, w - 1)) {
+                  s += a[o + x]
+                  c++
+                }
+                for (x in 0 until w) {
+                  tmp[o + x] = s / c
+                  val add = x + r + 1
+                  if (add < w) {
+                    s += a[o + add]
+                    c++
+                  }
+                  val sub = x - r
+                  if (sub >= 0) {
+                    s -= a[o + sub]
+                    c--
+                  }
+                }
+              }
+              for (x in 0 until w) {
+                var s = 0f
+                var c = 0
+                for (y in 0..Math.min(r, h - 1)) {
+                  s += tmp[y * w + x]
+                  c++
+                }
+                for (y in 0 until h) {
+                  a[y * w + x] = s / c
+                  val add = y + r + 1
+                  if (add < h) {
+                    s += tmp[add * w + x]
+                    c++
+                  }
+                  val sub = y - r
+                  if (sub >= 0) {
+                    s -= tmp[sub * w + x]
+                    c--
+                  }
+                }
+              }
+            }
+
+            // minimum filter (radius r), in place
+            private fun minf(a: FloatArray, w: Int, h: Int, r: Int, tmp: FloatArray) {
+              for (y in 0 until h) {
+                val o = y * w
+                for (x in 0 until w) {
+                  var m = a[o + x]
+                  val xa = Math.max(0, x - r)
+                  val xb = Math.min(w - 1, x + r)
+                  for (k in xa..xb) if (a[o + k] < m) m = a[o + k]
+                  tmp[o + x] = m
+                }
+              }
+              for (y in 0 until h) {
+                val ya = Math.max(0, y - r)
+                val yb = Math.min(h - 1, y + r)
+                for (x in 0 until w) {
+                  var m = tmp[y * w + x]
+                  for (k in ya..yb) if (tmp[k * w + x] < m) m = tmp[k * w + x]
+                  a[y * w + x] = m
+                }
+              }
+            }
+
+            // maps the brightness levels of a onto the brightness distribution of b (histogram matching), smoothed, monotone
+            private fun matchLut(a: ByteArray, b: ByteArray, n: Int): IntArray {
+              val ha = IntArray(256)
+              val hb = IntArray(256)
+              for (i in 0 until n) {
+                ha[a[i].toInt() and 255]++
+                hb[b[i].toInt() and 255]++
+              }
+              val raw = FloatArray(256)
+              val tot = n.toFloat()
+              var ca = 0
+              var cb = 0
+              var u = 0
+              for (v in 0 until 256) {
+                val mid = (ca + 0.5f * ha[v]) / tot
+                ca += ha[v]
+                while (u < 255 && (cb + hb[u]) / tot < mid) {
+                  cb += hb[u]
+                  u++
+                }
+                raw[v] = u.toFloat()
+              }
+              val lut = IntArray(256)
+              for (v in 0 until 256) {
+                var s = 0f
+                var c = 0
+                for (k in -3..3) {
+                  val j = v + k
+                  if (j in 0..255) {
+                    s += raw[j]
+                    c++
+                  }
+                }
+                lut[v] = Math.round(s / c)
+              }
+              return lut
+            }
+
+            // ---------- alignment ----------
+            // picture of f seen from the reference: every pixel reads f at (x, y) + shift, the shift being interpolated between the 32 px tiles.
+            // valid = 1 where the source pixel exists, 0 outside (such pixels are not used)
+            private fun warpTiles(f: IntArray, w: Int, h: Int, al: Aligned, out: IntArray, valid: FloatArray) {
+              val t = al.tile
+              val gw = al.gw
+              val gh = al.gh
+              val tx0 = IntArray(w)
+              val tx1 = IntArray(w)
+              val txw = FloatArray(w)
+              for (x in 0 until w) {
+                val fx = (x + 0.5f) / t - 0.5f
+                var i0 = Math.floor(fx.toDouble()).toInt()
+                val wx = fx - i0
+                var i1 = i0 + 1
+                if (i0 < 0) i0 = 0
+                if (i0 > gw - 1) i0 = gw - 1
+                if (i1 < 0) i1 = 0
+                if (i1 > gw - 1) i1 = gw - 1
+                tx0[x] = i0
+                tx1[x] = i1
+                txw[x] = wx
+              }
+              for (y in 0 until h) {
+                val fy = (y + 0.5f) / t - 0.5f
+                var j0 = Math.floor(fy.toDouble()).toInt()
+                val wy = fy - j0
+                var j1 = j0 + 1
+                if (j0 < 0) j0 = 0
+                if (j0 > gh - 1) j0 = gh - 1
+                if (j1 < 0) j1 = 0
+                if (j1 > gh - 1) j1 = gh - 1
+                for (x in 0 until w) {
+                  val wx = txw[x]
+                  val a = j0 * gw + tx0[x]
+                  val b = j0 * gw + tx1[x]
+                  val c = j1 * gw + tx0[x]
+                  val d = j1 * gw + tx1[x]
+                  val sxv = (al.sx[a] * (1f - wx) + al.sx[b] * wx) * (1f - wy) + (al.sx[c] * (1f - wx) + al.sx[d] * wx) * wy
+                  val syv = (al.sy[a] * (1f - wx) + al.sy[b] * wx) * (1f - wy) + (al.sy[c] * (1f - wx) + al.sy[d] * wx) * wy
+                  var px = x + sxv
+                  var py = y + syv
+                  val i = y * w + x
+                  val ok = if (px < 0f || py < 0f || px > w - 1f || py > h - 1f) 0f else 1f
+                  if (px < 0f) px = 0f
+                  if (py < 0f) py = 0f
+                  if (px > w - 1.001f) px = w - 1.001f
+                  if (py > h - 1.001f) py = h - 1.001f
+                  val x0 = px.toInt()
+                  val y0 = py.toInt()
+                  val ax = px - x0
+                  val ay = py - y0
+                  val o = y0 * w + x0
+                  val p00 = f[o]
+                  val p01 = f[o + 1]
+                  val p10 = f[o + w]
+                  val p11 = f[o + w + 1]
+                  var res = 255 shl 24
+                  var sh = 16
+                  while (sh >= 0) {
+                    val v0 = ((p00 shr sh) and 255) * (1f - ax) + ((p01 shr sh) and 255) * ax
+                    val v1 = ((p10 shr sh) and 255) * (1f - ax) + ((p11 shr sh) and 255) * ax
+                    res = res or (Algo.c8i((v0 * (1f - ay) + v1 * ay + 0.5f).toInt()) shl sh)
+                    sh -= 8
+                  }
+                  out[i] = res
+                  valid[i] = ok
+                }
+              }
+            }
+
+            // ---------- weights ----------
+            private val expLut = FloatArray(256) {
+              val d = it / 255f - 0.5f
+              Math.exp((-d * d / (2.0 * 0.25 * 0.25)).toDouble()).toFloat()
+            }
+
+            // raw fusion weight of every pixel: well exposed (each channel near mid grey) x local contrast above the noise x colourfulness
+            private fun rawWeights(px: IntArray, w: Int, h: Int, noise: Float, out: FloatArray) {
+              val n = w * h
+              val lum = FloatArray(n)
+              for (i in 0 until n) {
+                val p = px[i]
+                lum[i] = (((p shr 16) and 255) * 77 + ((p shr 8) and 255) * 151 + (p and 255) * 28) * (1f / 65280f)
+              }
+              val c = FloatArray(n)
+              val nf = 2.2f * noise / 255f
+              for (y in 1 until h - 1) {
+                for (x in 1 until w - 1) {
+                  val i = y * w + x
+                  var d = 4f * lum[i] - lum[i - 1] - lum[i + 1] - lum[i - w] - lum[i + w]
+                  if (d < 0f) d = -d
+                  d -= nf
+                  c[i] = if (d > 0f) d else 0f
+                }
+              }
+              box(c, w, h, 1, out)
+              for (i in 0 until n) {
+                val p = px[i]
+                val r = (p shr 16) and 255
+                val g = (p shr 8) and 255
+                val b = p and 255
+                val e = expLut[r] * expLut[g] * expLut[b]
+                val m = (r + g + b) * (1f / 765f)
+                val dr = r * (1f / 255f) - m
+                val dg = g * (1f / 255f) - m
+                val db = b * (1f / 255f) - m
+                val sat = Math.sqrt(((dr * dr + dg * dg + db * db) * (1f / 3f)).toDouble()).toFloat()
+                out[i] = e * Math.sqrt((c[i] + 0.02f).toDouble()).toFloat() * Math.sqrt(Math.sqrt((sat + 0.1f).toDouble())).toFloat()
+              }
+            }
+
+            // ---------- pyramids ----------
+            private fun levelsFor(w: Int, h: Int): Int {
+              var m = Math.min(w, h)
+              var n = 1
+              while (m >= 16 && n < 7) {
+                m = (m + 1) / 2
+                n++
+              }
+              return n
+            }
+
+            // 5-tap binomial blur + decimation by 2
+            private fun reduce(src: FloatArray, sw: Int, sh: Int, dst: FloatArray, tmp: FloatArray) {
+              val dw = (sw + 1) / 2
+              val dh = (sh + 1) / 2
+              for (y in 0 until sh) {
+                val r = y * sw
+                for (x in 0 until dw) {
+                  val c = 2 * x
+                  val i0 = if (c - 2 < 0) 0 else c - 2
+                  val i1 = if (c - 1 < 0) 0 else c - 1
+                  val i3 = if (c + 1 > sw - 1) sw - 1 else c + 1
+                  val i4 = if (c + 2 > sw - 1) sw - 1 else c + 2
+                  tmp[y * dw + x] = (src[r + i0] + 4f * src[r + i1] + 6f * src[r + c] + 4f * src[r + i3] + src[r + i4]) * (1f / 16f)
+                }
+              }
+              for (y in 0 until dh) {
+                val c = 2 * y
+                val j0 = if (c - 2 < 0) 0 else c - 2
+                val j1 = if (c - 1 < 0) 0 else c - 1
+                val j3 = if (c + 1 > sh - 1) sh - 1 else c + 1
+                val j4 = if (c + 2 > sh - 1) sh - 1 else c + 2
+                for (x in 0 until dw) {
+                  dst[y * dw + x] = (tmp[j0 * dw + x] + 4f * tmp[j1 * dw + x] + 6f * tmp[c * dw + x] + 4f * tmp[j3 * dw + x] + tmp[j4 * dw + x]) * (1f / 16f)
+                }
+              }
+            }
+
+            // bilinear enlargement; add = true: dst += result, false: dst = result
+            private fun expand(src: FloatArray, sw: Int, sh: Int, dst: FloatArray, dw: Int, dh: Int, add: Boolean, sign: Float) {
+              val x0a = IntArray(dw)
+              val x1a = IntArray(dw)
+              val txa = FloatArray(dw)
+              for (x in 0 until dw) {
+                var fx = (x + 0.5f) * sw / dw - 0.5f
+                if (fx < 0f) fx = 0f
+                var x0 = fx.toInt()
+                if (x0 > sw - 1) x0 = sw - 1
+                x0a[x] = x0
+                x1a[x] = Math.min(sw - 1, x0 + 1)
+                txa[x] = fx - x0
+              }
+              for (y in 0 until dh) {
+                var fy = (y + 0.5f) * sh / dh - 0.5f
+                if (fy < 0f) fy = 0f
+                var y0 = fy.toInt()
+                if (y0 > sh - 1) y0 = sh - 1
+                val y1 = Math.min(sh - 1, y0 + 1)
+                val ty = fy - y0
+                val r0 = y0 * sw
+                val r1 = y1 * sw
+                for (x in 0 until dw) {
+                  val tx = txa[x]
+                  val a = x0a[x]
+                  val b = x1a[x]
+                  val v = (src[r0 + a] * (1f - tx) + src[r0 + b] * tx) * (1f - ty) + (src[r1 + a] * (1f - tx) + src[r1 + b] * tx) * ty
+                  if (add) dst[y * dw + x] += sign * v else dst[y * dw + x] = sign * v
+                }
+              }
+            }
+
+            // Where the base frames disagreed with each other (their merge weight is low: something moved while they were taken) the bracket
+            // has to match the reference more closely there. ws/count come from the Merger. Result at working size: 1 = static, towards 0 = moving (grown a little).
+            fun motionMask(ws: ByteArray, count: Int, w: Int, h: Int, bw: Int, bh: Int): FloatArray {
+              val out = FloatArray(bw * bh)
+              val full = 8f * Math.max(1, count)
+              for (dy in 0 until bh) {
+                val ya = dy * h / bh
+                val yb = Math.max(ya + 1, (dy + 1) * h / bh)
+                for (dx in 0 until bw) {
+                  val xa = dx * w / bw
+                  val xb = Math.max(xa + 1, (dx + 1) * w / bw)
+                  var s = 0
+                  var c = 0
+                  for (y in ya until Math.min(h, yb)) {
+                    for (x in xa until Math.min(w, xb)) {
+                      s += ws[y * w + x].toInt() and 255
+                      c++
+                    }
+                  }
+                  val a = if (c == 0) 1f else s / (c * full)
+                  out[dy * bw + dx] = Algo.ss(0.5f, 0.85f, a)
+                }
+              }
+              val tmp = FloatArray(bw * bh)
+              minf(out, bw, bh, 2, tmp)
+              box(out, bw, bh, 2, tmp)
+              return out
+            }
+
+            // ---------- fusion ----------
+            // r: merged base picture (w x h), changed in place. raw: the bracket frames, all bw x bh (a reduced size of the same picture).
+            // baseBoost: extra weight of the base picture. motion: see motionMask (null = none). Returns how many bracket frames were used.
+            fun fuse(r: IntArray, w: Int, h: Int, raw: List<IntArray>, bw: Int, bh: Int, baseBoost: Float, motion: FloatArray?): Int {
+              if (raw.isEmpty()) return 0
+              tl = System.nanoTime()
+              val n = bw * bh
+              val rs = resizeBox(r, w, h, bw, bh)
+              val refL = Merge.luma8(rs, bw, bh)
+              val refPyr = Merge.pyramid(refL, bw, bh)
+              lap("resize+pyr")
+              val frames = ArrayList<IntArray>()
+              val wq = ArrayList<ShortArray>()
+              val wsum = FloatArray(n)
+              val tmp = FloatArray(n)
+              val wk = FloatArray(n)
+              // the base picture
+              rawWeights(rs, bw, bh, Algo.noiseSigma(rs, bw, bh), wk)
+              run {
+                val q = ShortArray(n)
+                for (i in 0 until n) {
+                  val v = wk[i] * baseBoost
+                  wsum[i] += v
+                  q[i] = Math.min(32000, (v * 20000f).toInt()).toShort()
+                }
+                frames.add(rs)
+                wq.add(q)
+              }
+              // the base picture is left alone except where it is nearly burnt out or very dark: only there the bracket takes over
+              val need = FloatArray(n)
+              for (i in 0 until n) {
+                val p = rs[i]
+                val r8 = (p shr 16) and 255
+                val g8 = (p shr 8) and 255
+                val b8 = p and 255
+                val mx = Math.max(r8, Math.max(g8, b8))
+                val lu = (r8 * 77 + g8 * 151 + b8 * 28) shr 8
+                val hi = Algo.ss(205f, 248f, mx.toFloat())
+                val lo = 1f - Algo.ss(18f, 70f, lu.toFloat())
+                need[i] = Math.max(hi, lo)
+              }
+              box(need, bw, bh, 3, tmp)
+              var used = 0
+              for (f in raw) {
+                if (f.size != n) continue
+                val fl = Merge.luma8(f, bw, bh)
+                val lut = matchLut(fl, refL, n)
+                val fm = ByteArray(n)
+                for (i in 0 until n) fm[i] = lut[fl[i].toInt() and 255].toByte()
+                lap("lut")
+                val al = Merge.align(refPyr, Merge.pyramid(fm, bw, bh))
+                lap("align")
+                val px = IntArray(n)
+                val valid = FloatArray(n)
+                warpTiles(f, bw, bh, al, px, valid)
+                // ghosts: where the aligned frame, brought to the reference's brightness, still disagrees with the reference (something moved)
+                lap("warp")
+                val fa = Merge.luma8(px, bw, bh)
+                val dd = FloatArray(n)
+                val vv = FloatArray(n)
+                // a clipped pixel only says "at least this bright" (or "at most this dark"), so values are compared as intervals.
+                // Alignment is only good to about a pixel, so every reference pixel is compared with the 3x3 neighbourhood of the frame
+                // and the best match counts (an edge that is half a pixel off must not look like motion).
+                val flo = FloatArray(256)
+                val fhi = FloatArray(256)
+                val rlo = FloatArray(256)
+                val rhi = FloatArray(256)
+                for (v in 0 until 256) {
+                  val pm = lut[v].toFloat()
+                  flo[v] = pm
+                  fhi[v] = pm
+                  if (v >= 246) {
+                    flo[v] = lut[246].toFloat() - 25f
+                    fhi[v] = 1000f
+                  } else if (v <= 10) {
+                    flo[v] = -1000f
+                    fhi[v] = lut[10].toFloat() + 25f
+                  }
+                  rlo[v] = v.toFloat()
+                  rhi[v] = v.toFloat()
+                  if (v >= 250) {
+                    rlo[v] = 225f
+                    rhi[v] = 1000f
+                  } else if (v <= 6) {
+                    rlo[v] = -1000f
+                    rhi[v] = 31f
+                  }
+                }
+                for (y in 1 until bh - 1) {
+                  for (x in 1 until bw - 1) {
+                    val i = y * bw + x
+                    if (valid[i] <= 0f) continue
+                    val b = refL[i].toInt() and 255
+                    val l1 = rlo[b]
+                    val h1 = rhi[b]
+                    var best = 1000f
+                    // only where the reference has an edge can a small misalignment explain a difference; on flat ground compare directly
+                    val gx = (refL[i + 1].toInt() and 255) - (refL[i - 1].toInt() and 255)
+                    val gy = (refL[i + bw].toInt() and 255) - (refL[i - bw].toInt() and 255)
+                    if (Math.abs(gx) + Math.abs(gy) < 14) {
+                      val a = fa[i].toInt() and 255
+                      best = Math.max(0f, Math.max(l1, flo[a]) - Math.min(h1, fhi[a]))
+                    } else {
+                      for (dy in -1..1) {
+                        val o = i + dy * bw
+                        for (dx in -1..1) {
+                          val a = fa[o + dx].toInt() and 255
+                          val d = Math.max(0f, Math.max(l1, flo[a]) - Math.min(h1, fhi[a]))
+                          if (d < best) best = d
+                        }
+                      }
+                    }
+                    dd[i] = best
+                    vv[i] = 1f
+                  }
+                }
+                box(dd, bw, bh, 3, tmp)
+                box(vv, bw, bh, 3, tmp)
+                val ghost = FloatArray(n)
+                var gs = 0.0
+                var gc = 0
+                for (i in 0 until n) {
+                  var g = 1f
+                  if (vv[i] > 0.25f) {
+                    // more sensitive in the shadows, where a moving object differs little in absolute levels
+                    val b = (refL[i].toInt() and 255).toFloat()
+                    // where the base frames disagreed (something moved) the bracket has to match the reference more closely
+                    val km = if (motion != null) 0.35f + 0.65f * motion[i] else 1f
+                    g = 1f - Algo.ss((7f + 0.10f * b) * km, (18f + 0.22f * b) * km, dd[i] / vv[i])
+                    g = g * g * g
+                  }
+                  if (valid[i] <= 0f) g = 0f
+                  ghost[i] = g
+                  if (valid[i] > 0f) {
+                    gs += g
+                    gc++
+                  }
+                }
+                if (gc == 0 || gs / gc < 0.4) continue
+                minf(ghost, bw, bh, 1, tmp)
+                box(ghost, bw, bh, 2, tmp)
+                dbg?.add(ghost.copyOf())
+                dbg?.add(dd.copyOf())
+                lap("ghost")
+                rawWeights(px, bw, bh, Algo.noiseSigma(px, bw, bh), wk)
+                lap("weights")
+                val q = ShortArray(n)
+                for (i in 0 until n) {
+                  val v = wk[i] * ghost[i] * need[i]
+                  wsum[i] += v
+                  q[i] = Math.min(32000, (v * 20000f).toInt()).toShort()
+                }
+                frames.add(px)
+                wq.add(q)
+                used++
+              }
+              if (used == 0) return 0
+              for (i in 0 until n) wsum[i] += 1e-5f
+
+              lap("prep")
+              val nl = levelsFor(bw, bh)
+              val lw = IntArray(nl)
+              val lh = IntArray(nl)
+              lw[0] = bw
+              lh[0] = bh
+              for (l in 1 until nl) {
+                lw[l] = (lw[l - 1] + 1) / 2
+                lh[l] = (lh[l - 1] + 1) / 2
+              }
+              // fused Laplacian pyramid, one set per colour channel
+              val acc = Array(3) { Array(nl) { l -> FloatArray(lw[l] * lh[l]) } }
+              val gwp = Array(nl) { l -> FloatArray(lw[l] * lh[l]) }
+              for (k in frames.indices) {
+                val q = wq[k]
+                val gp = frames[k]
+                for (i in 0 until n) gwp[0][i] = q[i] * (1f / 20000f) / wsum[i]
+                for (l in 1 until nl) reduce(gwp[l - 1], lw[l - 1], lh[l - 1], gwp[l], tmp)
+                val next = java.util.concurrent.atomic.AtomicInteger(0)
+                Par.run(3) {
+                  val g = Array(nl) { l -> FloatArray(lw[l] * lh[l]) }
+                  val t2 = FloatArray(n)
+                  while (true) {
+                    val ch = next.getAndIncrement()
+                    if (ch >= 3) break
+                    val sh = 16 - 8 * ch
+                    for (i in 0 until n) g[0][i] = ((gp[i] shr sh) and 255).toFloat()
+                    for (l in 1 until nl) reduce(g[l - 1], lw[l - 1], lh[l - 1], g[l], t2)
+                    for (l in 0 until nl - 1) expand(g[l + 1], lw[l + 1], lh[l + 1], g[l], lw[l], lh[l], true, -1f)
+                    for (l in 0 until nl) {
+                      val a = acc[ch][l]
+                      val gg = g[l]
+                      val ww = gwp[l]
+                      for (i in a.indices) a[i] += ww[i] * gg[i]
+                    }
+                  }
+                }
+              }
+              lap("pyramids")
+              // collapse
+              for (ch in 0 until 3) {
+                for (l in nl - 2 downTo 0) expand(acc[ch][l + 1], lw[l + 1], lh[l + 1], acc[ch][l], lw[l], lh[l], true, 1f)
+              }
+              // correction at working size: fused - reference; applied to the full-size picture (its fine detail stays untouched)
+              val dr = acc[0][0]
+              val dg = acc[1][0]
+              val db = acc[2][0]
+              for (i in 0 until n) {
+                val p = rs[i]
+                dr[i] -= ((p shr 16) and 255).toFloat()
+                dg[i] -= ((p shr 8) and 255).toFloat()
+                db[i] -= (p and 255).toFloat()
+              }
+              lap("collapse")
+              applyDelta(r, w, h, dr, dg, db, refL, bw, bh, mixHi, mixLo)
+              lap("apply")
+              return used
+            }
+
+            // r += the correction fields (bw x bh) enlarged to the full size, scaled by m. The enlargement is edge-aware (joint bilateral):
+            // a pixel takes its correction from the working-size neighbours that looked like it in the reference, so the correction
+            // follows the sharp edges of the full-size picture instead of leaving a bright or dark rim around them.
+            private fun applyDelta(r: IntArray, w: Int, h: Int, dr: FloatArray, dg: FloatArray, db: FloatArray, refL: ByteArray, bw: Int, bh: Int, mHi: Float, mLo: Float) {
+              val sigS = 0.8f
+              val cx = IntArray(w * 3)
+              val cw = FloatArray(w * 3)
+              for (x in 0 until w) {
+                val fx = (x + 0.5f) * bw / w - 0.5f
+                val c0 = Math.round(fx)
+                for (i in 0..2) {
+                  val c = c0 + i - 1
+                  val d = c - fx
+                  cw[3 * x + i] = Math.exp((-(d * d) / (2f * sigS * sigS)).toDouble()).toFloat()
+                  cx[3 * x + i] = Math.min(bw - 1, Math.max(0, c))
+                }
+              }
+              val rl = FloatArray(256) { (Math.exp((-(it * it) / (2.0 * 18.0 * 18.0))).toFloat() + 0.02f) }
+              val next = java.util.concurrent.atomic.AtomicInteger(0)
+              val strips = (h + 31) / 32
+              Par.run(Par.threads()) {
+                val ry = IntArray(3)
+                val rwy = FloatArray(3)
+                while (true) {
+                  val s = next.getAndIncrement()
+                  if (s >= strips) break
+                  for (y in s * 32 until Math.min(h, s * 32 + 32)) {
+                    val fy = (y + 0.5f) * bh / h - 0.5f
+                    val c0 = Math.round(fy)
+                    for (j in 0..2) {
+                      val c = c0 + j - 1
+                      val d = c - fy
+                      rwy[j] = Math.exp((-(d * d) / (2f * sigS * sigS)).toDouble()).toFloat()
+                      ry[j] = Math.min(bh - 1, Math.max(0, c)) * bw
+                    }
+                    for (x in 0 until w) {
+                      val i = y * w + x
+                      val p = r[i]
+                      val yl = (((p shr 16) and 255) * 77 + ((p shr 8) and 255) * 151 + (p and 255) * 28) shr 8
+                      var sw = 0f
+                      var sr = 0f
+                      var sg = 0f
+                      var sb = 0f
+                      for (j in 0..2) {
+                        val row = ry[j]
+                        val wj = rwy[j]
+                        for (k in 0..2) {
+                          val idx = row + cx[3 * x + k]
+                          var dl = yl - (refL[idx].toInt() and 255)
+                          if (dl < 0) dl = -dl
+                          val wg = wj * cw[3 * x + k] * rl[dl]
+                          sw += wg
+                          sr += wg * dr[idx]
+                          sg += wg * dg[idx]
+                          sb += wg * db[idx]
+                        }
+                      }
+                      val q = 1f / sw
+                      var vr = q * sr
+                      var vg = q * sg
+                      var vb = q * sb
+                      vr *= if (vr < 0f) mHi else mLo
+                      vg *= if (vg < 0f) mHi else mLo
+                      vb *= if (vb < 0f) mHi else mLo
+                      r[i] = (255 shl 24) or
+                        (Algo.c8i((((p shr 16) and 255) + vr + 0.5f).toInt()) shl 16) or
+                        (Algo.c8i((((p shr 8) and 255) + vg + 0.5f).toInt()) shl 8) or
+                        Algo.c8i(((p and 255) + vb + 0.5f).toInt())
+                    }
+                  }
+                }
+              }
+            }
+          }
+          KT_HDR
           cat > app/src/main/java/com/rupom/procam/MainActivity.kt <<'EOF'
           package com.rupom.procam
 
@@ -1651,9 +3317,12 @@ jobs:
           import android.hardware.camera2.TotalCaptureResult
           import android.hardware.camera2.params.TonemapCurve
           import android.net.Uri
+          import android.os.Build
           import android.os.Bundle
           import android.os.Handler
           import android.os.Looper
+          import android.os.VibrationEffect
+          import android.os.Vibrator
           import android.provider.MediaStore
           import android.provider.Settings
           import android.util.Range
@@ -1803,6 +3472,191 @@ jobs:
             }
           }
 
+          // the 0.6 / 1 / 2 / 5 zoom chips: a tap still picks a chip, a sideways drag on them becomes a zoom slide (the dial comes up).
+          // onSlide gets the finger travel in px, positive = finger moved left (zoom in, same as the dial).
+          class SlideRow(c: Context, private val onStart: () -> Unit, private val onSlide: (Float) -> Unit) : LinearLayout(c) {
+            private val slop = android.view.ViewConfiguration.get(c).scaledTouchSlop
+            private var x0 = 0f
+            private var y0 = 0f
+            private var lx = 0f
+            private var sliding = false
+
+            private fun check(e: MotionEvent): Boolean {
+              val ax = Math.abs(e.x - x0)
+              if (ax > slop && ax > Math.abs(e.y - y0)) {
+                sliding = true
+                lx = e.x
+                onStart()
+              }
+              return sliding
+            }
+
+            override fun onInterceptTouchEvent(e: MotionEvent): Boolean {
+              if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+                x0 = e.x
+                y0 = e.y
+                lx = e.x
+                sliding = false
+              } else if (e.actionMasked == MotionEvent.ACTION_MOVE && !sliding) {
+                check(e)
+              }
+              return sliding
+            }
+
+            override fun onTouchEvent(e: MotionEvent): Boolean {
+              when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                  x0 = e.x
+                  y0 = e.y
+                  lx = e.x
+                  sliding = false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                  if (!sliding) check(e)
+                  if (sliding) {
+                    onSlide(lx - e.x)
+                    lx = e.x
+                  }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> sliding = false
+              }
+              return true
+            }
+          }
+
+          // Portrait "f" dial: fixed stops, it settles on the nearest one. Auto is at the left end, then f/1.4 (most blur) ... f/16 (almost none).
+          class ApertureWheel(c: Context, private val labels: Array<String>, private val onPick: (Int) -> Unit, private val onTouch: () -> Unit = {}) : View(c) {
+            var pos = 0f
+            private val dn = c.resources.displayMetrics.density
+            private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+            private val tp = Paint(Paint.ANTI_ALIAS_FLAG)
+            private var anim: ValueAnimator? = null
+            private var last = 0f
+            private var picked = -1
+            private val degPerStop = 13f
+            private val gd = GestureDetector(c, object : GestureDetector.SimpleOnGestureListener() {
+              override fun onDown(e: MotionEvent): Boolean { anim?.cancel(); return true }
+              override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean { turn(dx); return true }
+              override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
+                anim?.cancel()
+                last = 0f
+                val a = ValueAnimator.ofFloat(0f, -vx * 0.16f)
+                a.duration = 650
+                a.interpolator = DecelerateInterpolator(2f)
+                a.addUpdateListener { v ->
+                  val x = v.animatedValue as Float
+                  turn(x - last)
+                  last = x
+                }
+                val cancelled = BooleanArray(1)
+                a.addListener(object : android.animation.AnimatorListenerAdapter() {
+                  override fun onAnimationCancel(animation: android.animation.Animator) { cancelled[0] = true }
+                  override fun onAnimationEnd(animation: android.animation.Animator) { if (!cancelled[0]) snap() }
+                })
+                anim = a
+                a.start()
+                return true
+              }
+            })
+            init {
+              tp.textSize = 13f * dn
+              tp.textAlign = Paint.Align.CENTER
+            }
+            private fun rad(): Float = width * 0.78f
+            private fun turn(dx: Float) {
+              val st = (dx / rad()).toDouble() * 180.0 / Math.PI / degPerStop
+              pos = (pos + st.toFloat()).coerceIn(0f, (labels.size - 1).toFloat())
+              val k = Math.round(pos)
+              if (k != picked) {
+                picked = k
+                onPick(k)
+              }
+              invalidate()
+            }
+            private fun snap() {
+              anim?.cancel()
+              val to = Math.round(pos).toFloat()
+              if (Math.abs(to - pos) < 0.002f) {
+                pos = to
+                invalidate()
+                return
+              }
+              val a = ValueAnimator.ofFloat(pos, to)
+              a.duration = 140
+              a.interpolator = DecelerateInterpolator()
+              a.addUpdateListener { v ->
+                pos = v.animatedValue as Float
+                invalidate()
+              }
+              anim = a
+              a.start()
+            }
+            // the owner sets the stop from outside (settings, restore defaults)
+            fun setStop(k: Int) {
+              anim?.cancel()
+              pos = k.toFloat()
+              picked = k
+              invalidate()
+            }
+            override fun onTouchEvent(e: MotionEvent): Boolean {
+              onTouch()
+              gd.onTouchEvent(e)
+              if (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL) {
+                val a = anim
+                if (a == null || !a.isStarted) snap()
+              }
+              return true
+            }
+            override fun onDraw(cv: Canvas) {
+              val w = width.toFloat()
+              val r = rad()
+              val top = 8f * dn
+              val cx = w / 2
+              val cy = top + r
+              p.style = Paint.Style.FILL
+              p.color = Color.argb(110, 90, 90, 90)
+              cv.drawCircle(cx, cy, r, p)
+              p.style = Paint.Style.STROKE
+              p.strokeWidth = 3f * dn
+              p.color = Color.argb(70, 255, 255, 255)
+              cv.drawCircle(cx, cy, r - 1.5f * dn, p)
+              val y0 = top + 10f * dn
+              // small ticks between the f-stops (thirds of a stop); none next to Auto
+              for (i in 1 until labels.size - 1) {
+                for (t in 1..2) {
+                  val ang = (i + t / 3f - pos) * degPerStop
+                  if (Math.abs(ang) > 44f) continue
+                  val fade = 1f - Math.min(1f, Math.abs(ang) / 50f)
+                  cv.save()
+                  cv.rotate(ang, cx, cy)
+                  p.strokeWidth = 1.5f * dn
+                  p.color = Color.argb((50 + 140 * fade).toInt(), 255, 255, 255)
+                  cv.drawLine(cx, y0, cx, y0 + 8f * dn, p)
+                  cv.restore()
+                }
+              }
+              for (i in labels.indices) {
+                val ang = (i - pos) * degPerStop
+                if (Math.abs(ang) > 44f) continue
+                val fade = 1f - Math.min(1f, Math.abs(ang) / 50f)
+                val al = (70 + 185 * fade).toInt()
+                cv.save()
+                cv.rotate(ang, cx, cy)
+                p.strokeWidth = 2.5f * dn
+                p.color = Color.argb(al, 255, 255, 255)
+                cv.drawLine(cx, y0, cx, y0 + 16f * dn, p)
+                tp.color = if (Math.abs(i - pos) < 0.5f) Color.parseColor("#FFC400") else Color.WHITE
+                tp.alpha = al
+                cv.drawText(labels[i].removePrefix("f/"), cx, y0 + 16f * dn + 18f * dn, tp)
+                cv.restore()
+              }
+              p.style = Paint.Style.STROKE
+              p.color = Color.parseColor("#FFC400")
+              p.strokeWidth = 3f * dn
+              cv.drawLine(cx, top + 8f * dn, cx, top + 32f * dn, p)
+            }
+          }
+
           class BFrame(val bytes: ByteArray, val omega: Float, val rot: Int, val kind: Int)
 
           // clock-like progress ring drawn around the shutter button
@@ -1937,16 +3791,16 @@ jobs:
               val w = width.toFloat()
               val h = height.toFloat()
               if (!built && width > 0) build()
-              val a = ss(0f, 0.34f, t)
+              val a = ss(0f, 0.22f, t)
               cv.save()
-              val k = 0.88f + 0.12f * a
+              val k = 0.90f + 0.10f * a
               cv.scale(k, k, w / 2f, h * 0.5f)
               pTitle.alpha = (255f * a).toInt()
               cv.drawText("Pro Cam", w / 2f, h * 0.5f - 6f * dn, pTitle)
               cv.restore()
-              pSub.alpha = (200f * ss(0.1f, 0.4f, t)).toInt()
+              pSub.alpha = (200f * ss(0.10f, 0.32f, t)).toInt()
               cv.drawText("CAMERA", w / 2f, h * 0.5f + 22f * dn, pSub)
-              val sp = ss(0.30f, 0.92f, t)
+              val sp = ss(0.20f, 0.78f, t)
               if (sp > 0f && sigLen > 0f) {
                 var remain = sp * sigLen
                 val pm = PathMeasure(sig, false)
@@ -1959,7 +3813,7 @@ jobs:
                   remain -= len
                 } while (pm.nextContour())
               }
-              val fa = ss(0.82f, 1f, t)
+              val fa = ss(0.70f, 0.86f, t)
               if (fa > 0f) {
                 pFill.alpha = (255f * fa).toInt()
                 cv.drawPath(sig, pFill)
@@ -2017,13 +3871,24 @@ jobs:
             private var ratio169 = false
             private var hq = true
             private var audioOn = true
-            private var stab = false
+            // video stabilizer: 0 Auto (OIS if the camera has it, else EIS), 1 OIS, 2 EIS, 3 OIS + EIS, 4 Off
+            private var stabMode = 0
+            private val stabNames = arrayOf("Auto", "OIS", "EIS", "OIS + EIS", "Off")
+            private var stabOisOk = false
+            private var stabEisOk = false
+            private var stabOn = 0
+            @Volatile private var stabSeen = -1
+            private lateinit var stabChip: TextView
             private var resIdx = 0
             private var ri = 3
             private var lastUri: Uri? = null
             private var lastMime = "image/*"
             private var evLo = 0
             private var evStep = 0f
+            private var evHi = 0
+            private var hdrSeq: HdrSeq? = null
+            private var hdrEvUser = 0
+            private var hdrEvNow = 0
             private var evStr = "0.0"
             private var manExp = false
             private var manWb = false
@@ -2063,13 +3928,17 @@ jobs:
             private var beautyLv = 1
             private var sharpLv = 2
             private var colBoost = true
-            private var apIdx = 1
-            private val apNames = arrayOf("f/1.4", "f/2.0", "f/2.8", "f/4.0")
-            private val apMul = floatArrayOf(1f, 0.75f, 0.55f, 0.38f)
+            // Portrait blur: 0 = Auto (follows how big the person is in the frame and the zoom), 1.. = a fixed f-stop (Portrait.fNames)
+            private var apIdx = 0
+            private var apChipV: TextView? = null
+            private lateinit var apWheel: ApertureWheel
+            private lateinit var apLabel: TextView
+            private var apDialOn = false
+            private val hideApR = Runnable { setApDial(false) }
             private val beautyNames = arrayOf("Off", "Basic", "Medium", "Strong")
             private val sharpNames = arrayOf("Off", "Low", "Medium", "High")
             private var hwBokeh = false
-            private val modeIds = intArrayOf(0, 4, 3, 5, 1, 2)
+            private val modeIds = intArrayOf(0, 4, 6, 3, 5, 1, 2)
             private var enhTimeIdx = 0
             private val enhTimeNames = arrayOf("Auto", "1 s", "1.5 s", "2 s")
             private val enhTimeVals = floatArrayOf(0f, 1f, 1.5f, 2f)
@@ -2082,6 +3951,7 @@ jobs:
             private val trailMinNames = arrayOf("1 min", "2 min", "5 min", "10 min")
             private val trailMinVals = floatArrayOf(1f, 2f, 5f, 10f)
             private var introOn = true
+            private var hapticOn = true
             private lateinit var ring: RingView
             private lateinit var modeScroll: HorizontalScrollView
             // camera facts used by Enhanced / Astro
@@ -2242,6 +4112,13 @@ jobs:
                 mark(c, i == sel)
                 ratioRow.addView(c, lp(-2, -2, 3))
               }
+              apChipV = null
+              if (mode == 3 && !hwBokeh) {
+                // the f chip: tap it and the f dial (Auto, f/1.4 ... f/16) comes up
+                val ac = chip(apText()) { showApDial() }
+                apChipV = ac
+                ratioRow.addView(ac, lp(-2, -2, 3))
+              }
               if (mode == 4) {
                 val tc = chip("\u23F1 " + enhTimeNames[enhTimeIdx]) { v ->
                   if (!burstOn) {
@@ -2328,6 +4205,17 @@ jobs:
                 }
               }
               hdrChip = chip("HDR") { toggleHdr() }
+              // video only: pick the stabilizer straight from the camera screen (Auto / OIS / EIS / OIS + EIS / Off)
+              stabChip = chip("STAB\nAuto") {
+                if (recording == null && !counting) {
+                  stabMode = (stabMode + 1) % stabNames.size
+                  saveSettings()
+                  rebind()
+                  refreshers.forEach { it() }
+                  toast("Stabilizer: " + stabText())
+                } else toast("Stop recording to change the stabilizer")
+              }
+              stabChip.visibility = View.GONE
               val setChip = chip("⚙") { openSettings() }
               val gridChip = chip(if (gridOn) "▦ Grid On" else "▦ Grid Off") { v ->
                 gridOn = !gridOn
@@ -2348,7 +4236,7 @@ jobs:
               topBar.addView(chevChip, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
               topBar.addView(hdrChip, FrameLayout.LayoutParams(-2, -2, Gravity.END or Gravity.CENTER_VERTICAL))
               main.addView(topBar, lp(-1, -2))
-              expPanel = rowOf(timerChip, resChip, gridChip, setChip)
+              expPanel = rowOf(timerChip, resChip, gridChip, stabChip, setChip)
               expPanel.setPadding(dp(4), dp(4), dp(4), dp(4))
               expPanel.background = bg(Color.parseColor("#E61A1424"), 20)
               expPanel.visibility = View.GONE
@@ -2359,7 +4247,8 @@ jobs:
               val sg = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 override fun onScale(d: ScaleGestureDetector): Boolean {
                   pinched = true
-                  zoomTo(zTarget * d.scaleFactor, true)
+                  // pinching only zooms: the dial is for sliding on the zoom chips (if it is already up, it just stays up)
+                  zoomTo(zTarget * d.scaleFactor, dialOn)
                   return true
                 }
               })
@@ -2391,7 +4280,7 @@ jobs:
               rl.topMargin = dp(34)
               area.addView(ratioRow, rl)
 
-              zoomRow = LinearLayout(this)
+              zoomRow = SlideRow(this, { showDial() }, { dx -> slideZoom(dx) })
               zoomRow.orientation = LinearLayout.HORIZONTAL
               zoomRow.gravity = Gravity.CENTER_VERTICAL
               zoomRow.setPadding(dp(4), dp(4), dp(4), dp(4))
@@ -2423,6 +4312,19 @@ jobs:
               val zl3 = FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
               zl3.bottomMargin = dp(14)
               area.addView(zoomRow, zl3)
+              // Portrait "f" dial (comes up from the f chip, in the same place as the zoom dial)
+              apWheel = ApertureWheel(this, Portrait.fNames, { k -> pickAp(k) }, { showApDial() })
+              apWheel.visibility = View.GONE
+              area.addView(apWheel, FrameLayout.LayoutParams(-1, dp(150), Gravity.BOTTOM))
+              apLabel = TextView(this)
+              apLabel.setTextColor(Color.WHITE)
+              apLabel.textSize = 22f
+              apLabel.setShadowLayer(6f, 0f, 0f, Color.BLACK)
+              apLabel.gravity = Gravity.CENTER
+              apLabel.visibility = View.GONE
+              val al2 = FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+              al2.bottomMargin = dp(154)
+              area.addView(apLabel, al2)
 
               proPanel = LinearLayout(this)
               proPanel.orientation = LinearLayout.VERTICAL
@@ -2491,7 +4393,7 @@ jobs:
               val strip = LinearLayout(this)
               strip.orientation = LinearLayout.HORIZONTAL
               strip.gravity = Gravity.CENTER
-              val names = arrayOf("PHOTO", "ENHANCED", "PORTRAIT", "ASTRO", "VIDEO", "PRO")
+              val names = arrayOf("PHOTO", "ENHANCED", "PRO HDR", "PORTRAIT", "ASTRO", "VIDEO", "PRO")
               for (i in names.indices) {
                 val c = chip(names[i]) { setMode(modeIds[i]) }
                 modeChips.add(c)
@@ -2569,6 +4471,10 @@ jobs:
                 grid.visibility = if (gridOn) View.VISIBLE else View.GONE
               }
               setting(common, "Startup Animation", { if (introOn) "On" else "Off" }) { introOn = !introOn }
+              setting(common, "Haptic Feedback", { if (hapticOn) "On" else "Off" }) {
+                hapticOn = !hapticOn
+                if (hapticOn) haptic(false)
+              }
               setting(common, "Display Refresh Rate", { if (maxHz) "Auto (max ${hzMax}Hz)" else "60Hz" }) {
                 maxHz = !maxHz
                 applyRefresh()
@@ -2595,7 +4501,10 @@ jobs:
               setting(photoBox, "Sharpness", { sharpNames[sharpLv] }) { sharpLv = (sharpLv + 1) % sharpNames.size }
               setting(photoBox, "Beautification", { beautyNames[beautyLv] }) { beautyLv = (beautyLv + 1) % beautyNames.size }
               setting(photoBox, "Smart Color", { if (colBoost) "On" else "Off" }) { colBoost = !colBoost }
-              setting(photoBox, "Portrait Blur", { apNames[apIdx] }) { apIdx = (apIdx + 1) % apNames.size }
+              setting(photoBox, "Portrait Aperture (blur)", { Portrait.fNames[apIdx] }) {
+                apIdx = (apIdx + 1) % Portrait.fNames.size
+                updateApChip()
+              }
               setting(photoBox, "Enhanced Capture Time", { enhTimeNames[enhTimeIdx] }) {
                 enhTimeIdx = (enhTimeIdx + 1) % enhTimeNames.size
                 if (mode == 4) buildRatioRow()
@@ -2621,9 +4530,10 @@ jobs:
                 if (mode == 1 && recording == null) rebind()
               }
               setting(videoBox, "Audio", { if (audioOn) "On" else "Off" }) { audioOn = !audioOn }
-              setting(videoBox, "Video Stabilization", { if (stab) "On" else "Off" }) {
-                stab = !stab
+              setting(videoBox, "Video Stabilizer", { stabText() }) {
+                stabMode = (stabMode + 1) % stabNames.size
                 if (mode == 1 && recording == null) rebind()
+                refreshers.forEach { it() }
               }
               setting(tail, "Restore Defaults", { "" }) {
                 gridOn = false
@@ -2631,7 +4541,7 @@ jobs:
                 ratio169 = false
                 hq = true
                 audioOn = true
-                stab = false
+                stabMode = 0
                 resIdx = 0
                 ri = 3
                 vRatio = 0
@@ -2642,11 +4552,12 @@ jobs:
                 beautyLv = 1
                 sharpLv = 2
                 colBoost = true
-                apIdx = 1
+                apIdx = 0
                 enhTimeIdx = 0
                 starSecIdx = 1
                 trailMinIdx = 1
                 introOn = true
+                hapticOn = true
                 maxHz = true
                 applyRefresh()
                 refreshers.forEach { it() }
@@ -2668,8 +4579,10 @@ jobs:
               loadLastThumb()
 
               val need = arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
-              if (need.all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }) startCamera()
-              else permLauncher.launch(need)
+              if (need.all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }) {
+                // let the first moments of the startup animation draw smoothly before the camera starts its (main-thread) set-up
+                if (introOn) handler.postDelayed({ if (!isFinishing && !isDestroyed) startCamera() }, 450) else startCamera()
+              } else permLauncher.launch(need)
             }
 
             private fun loadSettings() {
@@ -2678,7 +4591,8 @@ jobs:
               ratio169 = p.getBoolean("ratio169", ratio169)
               hq = p.getBoolean("hq", hq)
               audioOn = p.getBoolean("audioOn", audioOn)
-              stab = p.getBoolean("stab", stab)
+              // older versions saved a plain on/off (on = EIS)
+              stabMode = p.getInt("stabMode", if (p.getBoolean("stab", false)) 2 else 0).coerceIn(0, stabNames.size - 1)
               resIdx = p.getInt("resIdx", resIdx).coerceIn(0, resN.size - 1)
               ri = p.getInt("ri", ri).coerceIn(0, rates.size - 1)
               vRatio = p.getInt("vRatio", vRatio).coerceIn(0, vNames.size - 1)
@@ -2689,13 +4603,15 @@ jobs:
               beautyLv = p.getInt("beautyLv", beautyLv).coerceIn(0, 3)
               sharpLv = p.getInt("sharpLv", sharpLv).coerceIn(0, 3)
               colBoost = p.getBoolean("colBoost", colBoost)
-              apIdx = p.getInt("apIdx", apIdx).coerceIn(0, 3)
+              // "apF" is the new f-stop list (0 = Auto); the old 4-step "apIdx" is not carried over
+              apIdx = p.getInt("apF", apIdx).coerceIn(0, Portrait.fNames.size - 1)
               maxHz = p.getBoolean("maxHz", maxHz)
               enhTimeIdx = p.getInt("enhTimeIdx", enhTimeIdx).coerceIn(0, 3)
               astroSub = p.getInt("astroSub", astroSub).coerceIn(0, 2)
               starSecIdx = p.getInt("starSecIdx", starSecIdx).coerceIn(0, 2)
               trailMinIdx = p.getInt("trailMinIdx", trailMinIdx).coerceIn(0, 3)
               introOn = p.getBoolean("introOn", introOn)
+              hapticOn = p.getBoolean("hapticOn", hapticOn)
             }
 
             private fun saveSettings() {
@@ -2704,7 +4620,7 @@ jobs:
                 .putBoolean("ratio169", ratio169)
                 .putBoolean("hq", hq)
                 .putBoolean("audioOn", audioOn)
-                .putBoolean("stab", stab)
+                .putInt("stabMode", stabMode)
                 .putInt("resIdx", resIdx)
                 .putInt("ri", ri)
                 .putInt("vRatio", vRatio)
@@ -2715,13 +4631,14 @@ jobs:
                 .putInt("beautyLv", beautyLv)
                 .putInt("sharpLv", sharpLv)
                 .putBoolean("colBoost", colBoost)
-                .putInt("apIdx", apIdx)
+                .putInt("apF", apIdx)
                 .putBoolean("maxHz", maxHz)
                 .putInt("enhTimeIdx", enhTimeIdx)
                 .putInt("astroSub", astroSub)
                 .putInt("starSecIdx", starSecIdx)
                 .putInt("trailMinIdx", trailMinIdx)
                 .putBoolean("introOn", introOn)
+                .putBoolean("hapticOn", hapticOn)
                 .apply()
             }
 
@@ -2775,7 +4692,7 @@ jobs:
             override fun onResume() {
               super.onResume()
               if (!camStarted && checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startCamera()
-              if (mode == 4 || mode == 5) gyroSet(true)
+              if (isBurstMode(mode)) gyroSet(true)
             }
 
             override fun onStop() {
@@ -2868,10 +4785,82 @@ jobs:
               return if (z == z.toInt().toFloat()) "${z.toInt()}" else "$z"
             }
 
+            // sliding on the zoom chips: same feel as turning the dial (36 degrees of a wheel with radius 0.78 x screen width per octave)
+            private fun slideZoom(dx: Float) {
+              val rad = Math.max(1f, pv.width * 0.78f)
+              val oct = (dx / rad).toDouble() * 180.0 / Math.PI / 36.0
+              zoomTo(zTarget * Math.pow(2.0, oct).toFloat(), true)
+            }
+
             private fun showDial() {
+              if (apDialOn) {
+                // the f dial gives way to the zoom dial
+                pv.removeCallbacks(hideApR)
+                apDialOn = false
+                apWheel.animate().cancel()
+                apLabel.animate().cancel()
+                apWheel.visibility = View.GONE
+                apLabel.visibility = View.GONE
+                saveSettings()
+              }
               pv.removeCallbacks(hideDialR)
               pv.postDelayed(hideDialR, 1400)
               if (!dialOn) setDial(true)
+            }
+
+            // ---------- Portrait f dial ----------
+            private fun apText(): String = if (apIdx == 0) "f Auto" else Portrait.fNames[apIdx]
+
+            private fun updateApChip() {
+              apChipV?.text = apText()
+              apLabel.text = apText()
+              if (mode == 3 && recording == null && !counting && !burstOn) info.text = modeInfo()
+            }
+
+            private fun pickAp(k: Int) {
+              apIdx = k.coerceIn(0, Portrait.fNames.size - 1)
+              updateApChip()
+            }
+
+            private fun showApDial() {
+              if (mode != 3 || burstOn) return
+              pv.removeCallbacks(hideApR)
+              pv.postDelayed(hideApR, 2200)
+              if (dialOn) {
+                // the zoom dial gives way to the f dial
+                pv.removeCallbacks(hideDialR)
+                dialOn = false
+                zoomWheel.animate().cancel()
+                zoomLabel.animate().cancel()
+                zoomWheel.visibility = View.GONE
+                zoomLabel.visibility = View.GONE
+              }
+              if (!apDialOn) setApDial(true)
+            }
+
+            private fun setApDial(on: Boolean) {
+              apDialOn = on
+              apWheel.animate().cancel()
+              apLabel.animate().cancel()
+              zoomRow.animate().cancel()
+              if (on) {
+                apWheel.setStop(apIdx)
+                apLabel.text = apText()
+                for (v in arrayOf<View>(apWheel, apLabel)) {
+                  v.alpha = 0f
+                  v.visibility = View.VISIBLE
+                  v.animate().alpha(1f).setDuration(180).start()
+                }
+                zoomRow.animate().alpha(0f).setDuration(150).withEndAction { zoomRow.visibility = View.INVISIBLE }.start()
+              } else {
+                for (v in arrayOf<View>(apWheel, apLabel)) {
+                  v.animate().alpha(0f).setDuration(220).withEndAction { v.visibility = View.GONE }.start()
+                }
+                zoomRow.alpha = 0f
+                zoomRow.visibility = View.VISIBLE
+                zoomRow.animate().alpha(1f).setDuration(220).start()
+                saveSettings()
+              }
             }
 
             private fun setDial(on: Boolean) {
@@ -2984,6 +4973,10 @@ jobs:
               if (recording != null || counting || burstOn) return
               mode = m
               if (m != 2) { manExp = false; manWb = false; wasManual = false }
+              if (apDialOn && m != 3) {
+                pv.removeCallbacks(hideApR)
+                setApDial(false)
+              }
               for (i in modeChips.indices) mark(modeChips[i], modeIds[i] == m)
               val mi = modeIds.indexOf(m)
               if (mi >= 0 && mi < modeChips.size) {
@@ -2992,8 +4985,8 @@ jobs:
               }
               reveal(proPanel, m == 2)
               ring.reset()
-              ring.visibility = if (m == 4 || m == 5) View.VISIBLE else View.GONE
-              gyroSet(m == 4 || m == 5)
+              ring.visibility = if (isBurstMode(m)) View.VISIBLE else View.GONE
+              gyroSet(isBurstMode(m))
               buildRatioRow()
               updateResChip()
               updateShutter()
@@ -3062,10 +5055,17 @@ jobs:
               val ar = if (mode == 1) (if (vRatio == 1) AspectRatio.RATIO_4_3 else AspectRatio.RATIO_16_9) else if (ratio169) AspectRatio.RATIO_16_9 else AspectRatio.RATIO_4_3
               val pb = Preview.Builder().setTargetAspectRatio(ar)
               if (mode == 1) {
+                // find out what this camera can stabilise with, decide what to switch on (explicitly: OIS and EIS are never left to chance)
+                stabProbe(p, if (back) CameraSelector.DEFAULT_BACK_CAMERA else CameraSelector.DEFAULT_FRONT_CAMERA)
+                stabOn = stabResolve()
+                stabSeen = -1
                 pb.setTargetFrameRate(range)
-                Camera2Interop.Extender(pb).setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
+                val pex = Camera2Interop.Extender(pb)
+                pex.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
+                stabOpts(pex)
+                pex.setSessionCaptureCallback(vidWatch)
               }
-              if (mode == 4 || mode == 5) Camera2Interop.Extender(pb).setSessionCaptureCallback(aeWatch)
+              if (isBurstMode(mode)) Camera2Interop.Extender(pb).setSessionCaptureCallback(aeWatch)
               val preview = pb.build()
               preview.setSurfaceProvider(pv.surfaceProvider)
               prev = preview
@@ -3086,7 +5086,7 @@ jobs:
                   val vb = VideoCapture.Builder(rb.build()).setTargetFrameRate(range)
                   val ex = Camera2Interop.Extender(vb)
                   ex.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
-                  if (stab) ex.setCaptureRequestOption(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON)
+                  stabOpts(ex)
                   val cap = vb.build()
                   vc = cap
                   cam = if (vRatio >= 2) {
@@ -3114,7 +5114,10 @@ jobs:
                 lastSel = -2
                 syncZoomUI()
                 if (mode == 3) zoomTo(portraitZoom) else if (mode == 5 && astroSub == 0) zoomTo(Math.min(zmax, 8f))
+                // (hardware blur known only now: the f chip is for the software blur only)
+                if (mode == 3) buildRatioRow()
                 info.text = modeInfo()
+                updateStabChip()
               } catch (e: Exception) {
                 if (mode == 1 && resF[resIdx] == 60) {
                   resIdx += 1
@@ -3129,6 +5132,7 @@ jobs:
               val es = cam.cameraInfo.exposureState
               val er = es.exposureCompensationRange
               evLo = er.lower
+              evHi = er.upper
               evStep = es.exposureCompensationStep.toFloat()
               evSb.max = er.upper - er.lower
               evSb.progress = -er.lower
@@ -3242,8 +5246,53 @@ jobs:
               }
             }
 
+            // ---------- haptics: a soft, short double tick for the shutter, one light tick when a long capture is done ----------
+            private var vibr: Vibrator? = null
+
+            @Suppress("DEPRECATION")
+            private fun vibrator(): Vibrator? {
+              var v = vibr
+              if (v == null) {
+                v = try { getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator } catch (e: Throwable) { null }
+                vibr = v
+              }
+              return v
+            }
+
+            private fun haptic(done: Boolean) {
+              if (!hapticOn) return
+              try {
+                val v = vibrator()
+                if (v == null || !v.hasVibrator()) {
+                  shutter.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                  return
+                }
+                var fx: VibrationEffect? = null
+                if (Build.VERSION.SDK_INT >= 31) {
+                  // the phone's own haptic engine: a light crisp tick, then a lower, softer one (smooth, not a buzz)
+                  if (v.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_TICK, VibrationEffect.Composition.PRIMITIVE_LOW_TICK)) {
+                    val c = VibrationEffect.startComposition()
+                    if (done) {
+                      c.addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.6f)
+                    } else {
+                      c.addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.55f)
+                      c.addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.7f, 38)
+                    }
+                    fx = c.compose()
+                  }
+                }
+                if (fx == null && v.hasAmplitudeControl()) {
+                  fx = if (done) VibrationEffect.createWaveform(longArrayOf(0, 12), intArrayOf(0, 70), -1)
+                  else VibrationEffect.createWaveform(longArrayOf(0, 12, 32, 16), intArrayOf(0, 90, 0, 60), -1)
+                }
+                val eff = fx ?: VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK)
+                v.vibrate(eff)
+              } catch (e: Throwable) {
+              }
+            }
+
             private fun onShutter() {
-              shutter.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+              haptic(false)
               if (counting) {
                 counting = false
                 handler.removeCallbacksAndMessages(null)
@@ -3263,8 +5312,11 @@ jobs:
               }
             }
 
+            // Enhanced, Pro HDR and Astro take several frames in one go
+            private fun isBurstMode(m: Int): Boolean = m == 4 || m == 5 || m == 6
+
             private fun shootNow() {
-              if (mode == 4 || mode == 5) burstStart() else takePhoto()
+              if (isBurstMode(mode)) burstStart() else takePhoto()
             }
 
             private fun countdown(n: Int, done: () -> Unit) {
@@ -3317,19 +5369,41 @@ jobs:
                     }
                     val usePortrait = md == 3 && !hwBokeh
                     val faces = if (usePortrait || (procOn && beautyLv > 0)) detectFaces(bmp) else emptyList<Rect>()
+                    // Portrait: the person mask comes from a reduced copy (the model works at about 256 px anyway)
+                    var pm: FloatArray? = null
+                    var pmw = 0
+                    var pmh = 0
                     if (usePortrait) {
-                      val r = try { portrait(bmp, faces) } catch (e: Throwable) { null }
-                      if (r != null) {
-                        bmp.recycle()
-                        bmp = r
-                      } else runOnUiThread { toast("No person found, saved without blur") }
+                      try {
+                        val s1 = Math.min(1f, 1024f / Math.max(bmp.width, bmp.height))
+                        pmw = Math.max(16, (bmp.width * s1).toInt())
+                        pmh = Math.max(16, (bmp.height * s1).toInt())
+                        val small = if (s1 < 1f) Bitmap.createScaledBitmap(bmp, pmw, pmh, true) else bmp
+                        pm = segmentPerson(small)
+                        if (small !== bmp) small.recycle()
+                      } catch (e: Throwable) {
+                        pm = null
+                      }
                     }
                     val w = bmp.width
                     val h = bmp.height
                     val px = IntArray(w * h)
                     bmp.getPixels(px, 0, w, 0, 0, w, h)
                     bmp.recycle()
-                    out = jpegOf(enhanceInts(px, w, h, photoParams(z), faces), w, h)
+                    // the normal photo processing first, the blur last, so the blurred background is never sharpened afterwards
+                    val res = enhanceInts(px, w, h, photoParams(z), faces)
+                    if (usePortrait) {
+                      val fa = IntArray(faces.size * 4)
+                      for (i in faces.indices) {
+                        fa[4 * i] = faces[i].left
+                        fa[4 * i + 1] = faces[i].top
+                        fa[4 * i + 2] = faces[i].right
+                        fa[4 * i + 3] = faces[i].bottom
+                      }
+                      val ok = try { pm != null && Portrait.render(res, w, h, pm, pmw, pmh, fa, apIdx, z) } catch (e: Throwable) { false }
+                      if (!ok) runOnUiThread { toast("No person found, saved without blur") }
+                    }
+                    out = jpegOf(res, w, h)
                   }
                 }
                 saveJpeg(out, if (raw) "RAW Photo Saved" else if (md == 3) "Portrait Saved" else "Photo Saved")
@@ -3345,7 +5419,8 @@ jobs:
               iv.isClickable = true
               root.addView(iv, FrameLayout.LayoutParams(-1, -1))
               val a = ValueAnimator.ofFloat(0f, 1f)
-              a.duration = 520
+              // about 2.2 s: the name fades in, the signature is written (readable), a short hold, then a soft fade into the camera
+              a.duration = 2200
               a.interpolator = android.view.animation.LinearInterpolator()
               a.addUpdateListener { v ->
                 iv.t = v.animatedValue as Float
@@ -3353,7 +5428,7 @@ jobs:
               }
               a.addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
-                  iv.animate().alpha(0f).setDuration(160).withEndAction { root.removeView(iv) }.start()
+                  iv.animate().alpha(0f).setDuration(220).withEndAction { root.removeView(iv) }.start()
                 }
               })
               iv.setOnClickListener { a.end() }
@@ -3409,10 +5484,89 @@ jobs:
               }
             }
 
+            // ---------- video stabilizer ----------
+            // what the chosen camera can do (read before binding)
+            private fun stabProbe(p: ProcessCameraProvider, sel: CameraSelector) {
+              stabOisOk = false
+              stabEisOk = false
+              try {
+                val infos = sel.filter(p.availableCameraInfos)
+                if (infos.isNotEmpty()) {
+                  val ci = Camera2CameraInfo.from(infos[0])
+                  stabOisOk = ci.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+                    ?.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
+                  stabEisOk = ci.getCameraCharacteristic(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+                    ?.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true
+                }
+              } catch (e: Throwable) {
+              }
+            }
+
+            // bit 1 = OIS, bit 2 = EIS. A mode the camera lacks falls back to the other one, so there is always the best available stabilisation.
+            private fun stabResolve(): Int {
+              var o = false
+              var e = false
+              when (stabMode) {
+                0, 1 -> if (stabOisOk) o = true else if (stabEisOk) e = true
+                2 -> if (stabEisOk) e = true else if (stabOisOk) o = true
+                3 -> {
+                  o = stabOisOk
+                  e = stabEisOk
+                }
+              }
+              return (if (o) 1 else 0) or (if (e) 2 else 0)
+            }
+
+            private fun stabBits(b: Int): String = when (b) { 1 -> "OIS"; 2 -> "EIS"; 3 -> "OIS+EIS"; else -> "Off" }
+
+            private fun stabText(): String {
+              val eff = stabBits(stabOn)
+              return if (stabMode == 0) "Auto ($eff)" else if (stabNames[stabMode].replace(" ", "") != eff) stabNames[stabMode] + " -> " + eff else stabNames[stabMode]
+            }
+
+            // writes the explicit OIS / EIS state into the camera requests of this video session (never half-way: OIS xor EIS unless both were asked for)
+            private fun <T> stabOpts(ex: Camera2Interop.Extender<T>) {
+              val ois = (stabOn and 1) != 0
+              val eis = (stabOn and 2) != 0
+              if (stabOisOk) ex.setCaptureRequestOption(
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                if (ois) CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON else CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
+              )
+              if (stabEisOk) ex.setCaptureRequestOption(
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                if (eis) CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON else CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+              )
+            }
+
+            // what the camera itself reports it is doing (so the screen shows the truth, not just the request)
+            private val vidWatch = object : CameraCaptureSession.CaptureCallback() {
+              override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+                val o = result.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE)
+                val e = result.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE)
+                val bits = (if (o != null && o == CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON) 1 else 0) or
+                  (if (e != null && e != CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF) 2 else 0)
+                if (bits != stabSeen) {
+                  stabSeen = bits
+                  handler.post { updateStabChip() }
+                }
+              }
+            }
+
+            private fun updateStabChip() {
+              if (!::stabChip.isInitialized) return
+              stabChip.visibility = if (mode == 1) View.VISIBLE else View.GONE
+              if (mode != 1) return
+              val shown = if (stabSeen >= 0) stabSeen else stabOn
+              stabChip.text = "STAB\n" + (if (stabMode == 0 && shown != 0) "Auto " else "") + stabBits(shown)
+              mark(stabChip, shown != 0)
+              if (recording == null && !counting) info.text = modeInfo()
+            }
+
             private fun modeInfo(): String {
-              if (mode == 1) return resN[resIdx] + (if (rawVideo) " RAW" else "")
-              if (mode == 3) return if (hwBokeh) "Portrait: hardware blur" else "Portrait: software blur"
+              if (mode == 1) return resN[resIdx] + (if (rawVideo) " RAW" else "") + "  |  " + stabBits(if (stabSeen >= 0) stabSeen else stabOn)
+              if (mode == 3) return if (hwBokeh) "Portrait: hardware blur" else "Portrait: software blur  |  " + apText()
               if (mode == 4) return "Enhanced photo" + (if (hasOis) "  |  OIS" else "")
+              if (mode == 6) return "Pro HDR: hold still for about 3 s" + (if (hasOis) "  |  OIS" else "")
               if (mode == 5) {
                 return if (astroSub == 0) "Moon: zoom in, tap the moon to focus"
                 else if (astroSub == 1) "Stars: use a tripod or rest the phone"
@@ -3441,7 +5595,7 @@ jobs:
 
             private fun sizeLimit(md: Int): Int {
               val big = Runtime.getRuntime().maxMemory() >= 400L * 1024L * 1024L
-              return if (md == 3) 3200 else if (big) 4200 else 3300
+              return if (big) 4200 else 3300
             }
 
             private fun photoParams(z: Float): EnhParams = EnhParams(procLevel, !procOn, sharpLv, beautyLv, colBoost, z > 1.9f, 1f, 1f)
@@ -3515,7 +5669,7 @@ jobs:
 
             private fun ringAt(k: Int): Float {
               val n = Math.max(1, burstPlan?.frames ?: 1)
-              val base = if (burstSub >= 2) 0.05f else 0f
+              val base = if (burstSub == 2 || burstSub == 3) 0.05f else 0f
               return Math.min(1f, base + (1f - base) * k / n)
             }
 
@@ -3526,13 +5680,21 @@ jobs:
                 return
               }
               gyroSet(true)
-              burstSub = if (mode == 4) 0 else 1 + astroSub
+              burstSub = if (mode == 4) 0 else if (mode == 6) 4 else 1 + astroSub
+              hdrSeq = null
               val om = Math.max(omegaFast, omegaSlow)
               burstTripod = omegaSlow >= 0f && omegaSlow <= 0.006f
               burstFocusLock = false
               val plan: BurstPlan
               if (burstSub == 0) {
                 plan = Plan.enhanced(aeNs, aeIso, om, hasOis, enhTimeVals[enhTimeIdx], isoLo, isoHi, expLo, expHi, manualCap)
+              } else if (burstSub == 4) {
+                // Pro HDR: 4 frames at the base exposure (detail, low noise), then the brightness bracket from dark to bright
+                val sq = Hdr.sequence(aeNs, aeIso, om, hasOis, isoLo, isoHi, expLo, expHi, manualCap, evLo * evStep, evHi * evStep, 4)
+                hdrSeq = sq
+                hdrEvUser = camera?.cameraInfo?.exposureState?.exposureCompensationIndex ?: 0
+                hdrEvNow = hdrEvUser
+                plan = BurstPlan(sq.expNs.size, 0L, 0, false, "hdr")
               } else if (!manualCap) {
                 toast("This camera does not allow manual exposure here, results may be limited")
                 plan = BurstPlan(if (burstSub == 3) 20 else 8, 0L, 0, false, "auto")
@@ -3556,7 +5718,8 @@ jobs:
               burstQ = q
               val sub = burstSub
               val z = burstZ
-              Thread { burstWork(q, sub, z) }.start()
+              val hsq = hdrSeq
+              Thread { burstWork(q, sub, z, hsq) }.start()
               img?.flashMode = ImageCapture.FLASH_MODE_OFF
               flashView.alpha = 0.5f
               flashView.animate().alpha(0f).setDuration(200).start()
@@ -3576,7 +5739,20 @@ jobs:
               val b = CaptureRequestOptions.Builder()
               b.setCaptureRequestOption(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
               b.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_LOCK, true)
-              if (plan.manual) {
+              val hs = if (burstSub == 4) hdrSeq else null
+              if (hs != null) {
+                // Pro HDR: every frame has its own exposure (without manual exposure the compensation is changed instead, see hdrNext)
+                if (hs.manual) {
+                  val k = Math.min(burstDone, hs.expNs.size - 1)
+                  val tn = hs.expNs[k]
+                  b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                  b.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, tn)
+                  b.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, hs.iso[k])
+                  if (tn > 100_000_000L && maxFrameNs > 0L) {
+                    b.setCaptureRequestOption(CaptureRequest.SENSOR_FRAME_DURATION, Math.min(tn + 5_000_000L, maxFrameNs))
+                  }
+                }
+              } else if (plan.manual) {
                 b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
                 b.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, plan.expNs)
                 b.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, plan.iso)
@@ -3587,7 +5763,7 @@ jobs:
               try {
                 val ci = Camera2CameraInfo.from(cam.cameraInfo)
                 if (hasOis) {
-                  val off = burstSub >= 2 && burstTripod
+                  val off = (burstSub == 2 || burstSub == 3) && burstTripod
                   b.setCaptureRequestOption(
                     CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
                     if (off) CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF else CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
@@ -3629,7 +5805,7 @@ jobs:
               try {
                 val c2 = Camera2CameraControl.from(cam.cameraControl)
                 val fut = c2.setCaptureRequestOptions(burstOptions(cam, plan))
-                fut.addListener({ burstFire() }, ContextCompat.getMainExecutor(this))
+                fut.addListener({ if (burstSub == 4) handler.postDelayed({ burstFire() }, 140) else burstFire() }, ContextCompat.getMainExecutor(this))
               } catch (e: Throwable) {
                 burstFire()
               }
@@ -3691,9 +5867,52 @@ jobs:
               ring.sweep(ringAt(burstDone + 1), frameMs(plan))
               if (burstStopReq || burstDone >= n) {
                 burstFinish()
+              } else if (burstSub == 4) {
+                burstFocusLock = true
+                hdrNext()
               } else if (burstDone == 1 && burstSub < 2) {
                 burstFocusLock = true
                 burstApply()
+              } else {
+                burstFireSoon()
+              }
+            }
+
+            // Pro HDR: set up the exposure of the next frame, then take it
+            private fun hdrNext() {
+              val q = burstQ
+              if (!burstOn) return
+              if (!burstStopReq && q != null && q.size > 4) {
+                handler.postDelayed({ hdrNext() }, 150)
+                return
+              }
+              val hs = hdrSeq
+              val cam = camera
+              if (hs == null || hs.manual || cam == null || evStep <= 0f) {
+                burstApply()
+                return
+              }
+              // no manual exposure on this camera: the bracket is made with the exposure compensation, the camera's own exposure follows it
+              val k = burstDone
+              val want = if (k < hs.nBase) hdrEvUser else (hdrEvUser + Math.round(hs.ev[k] / evStep)).coerceIn(evLo, evHi)
+              if (want == hdrEvNow) {
+                burstApply()
+                return
+              }
+              hdrEvNow = want
+              try {
+                val f = cam.cameraControl.setExposureCompensationIndex(want)
+                f.addListener({ handler.postDelayed({ burstApply() }, 320) }, ContextCompat.getMainExecutor(this))
+              } catch (e: Throwable) {
+                burstApply()
+              }
+            }
+
+            // the merge can be slower than the camera: while several frames are still waiting, hold the next shot back (keeps memory low)
+            private fun burstFireSoon() {
+              val q = burstQ
+              if (burstOn && !burstStopReq && q != null && q.size > 4) {
+                handler.postDelayed({ burstFireSoon() }, 150)
               } else {
                 burstFire()
               }
@@ -3725,7 +5944,7 @@ jobs:
                 return
               }
               val ex = Plan.skyExposure(tr.expNs, tr.iso, luma, burstTripod, 5_000_000_000L, isoLo, isoHi, expLo, expHi, if (burstSub == 3) 40 else 48)
-              val n = if (burstSub == 2) Plan.starsFrames(starSecVals[starSecIdx], ex[0], 15)
+              val n = if (burstSub == 2) Plan.starsFrames(starSecVals[starSecIdx], ex[0], 30)
               else Plan.trailsFrames(trailMinVals[trailMinIdx], ex[0], 240)
               val np = BurstPlan(n, ex[0], ex[1].toInt(), true, "sky")
               burstPlan = np
@@ -3754,17 +5973,25 @@ jobs:
                 if (cam != null) Camera2CameraControl.from(cam.cameraControl).clearCaptureRequestOptions()
               } catch (e: Throwable) {
               }
+              try {
+                val hs = hdrSeq
+                val cam = camera
+                if (hs != null && !hs.manual && cam != null && hdrEvNow != hdrEvUser) cam.cameraControl.setExposureCompensationIndex(hdrEvUser)
+              } catch (e: Throwable) {
+              }
+              hdrSeq = null
               applyManual()
               applyFlash()
               ring.reset()
               updateShutter()
+              if (!burstStopReq) haptic(true)
               info.text = "Processing..."
               toast("Processing...")
               q?.put(BFrame(ByteArray(0), 0f, 0, 1))
             }
 
             // ---------- burst worker (own thread): decode, merge / stack, finish, save ----------
-            private fun burstWork(q: LinkedBlockingQueue<BFrame>, sub: Int, z: Float) {
+            private fun burstWork(q: LinkedBlockingQueue<BFrame>, sub: Int, z: Float, hs: HdrSeq?) {
               var merger: Merger? = null
               var acc: IntArray? = null
               var w = 0
@@ -3775,6 +6002,12 @@ jobs:
               var firstBytes: ByteArray? = null
               var out: ByteArray? = null
               var label = ""
+              // Pro HDR: the bracket frames wait here at a reduced size, the base frames go through the merger as in Enhanced
+              val brk = ArrayList<IntArray>()
+              var bw = 0
+              var bh = 0
+              var hdrIdx = 0
+              var motion: FloatArray? = null
               synchronized(heavy) {
                 try {
                   val limit = sizeLimit(0)
@@ -3790,6 +6023,29 @@ jobs:
                       dropped++
                       continue
                     }
+                    if (sub == 4 && hs != null) {
+                      val fi = hdrIdx++
+                      if (fi >= hs.nBase) {
+                        // bracket frame: the fusion works at about 1150 px, the fine detail comes from the merged base frames
+                        if (used == 0) continue
+                        val bb = decodeLimited(f.bytes, 2400) ?: continue
+                        val bwid = bb.width
+                        val bhei = bb.height
+                        val bp = IntArray(bwid * bhei)
+                        bb.getPixels(bp, 0, bwid, 0, 0, bwid, bhei)
+                        bb.recycle()
+                        if (bw == 0) {
+                          val sc = Math.min(1f, 1152f / Math.max(w, h))
+                          bw = Math.max(16, Math.round(w * sc))
+                          bh = Math.max(16, Math.round(h * sc))
+                          // where the base frames disagreed (something moved) the bracket stays out: needs the merger's weights, so take them now
+                          val mg0 = merger
+                          if (mg0 != null) motion = Hdr.motionMask(mg0.ws, mg0.count, w, h, bw, bh)
+                        }
+                        if (bwid >= bw && bhei >= bh) brk.add(if (bwid == bw && bhei == bh) bp else Hdr.resizeBox(bp, bwid, bhei, bw, bh))
+                        continue
+                      }
+                    }
                     val bmp = decodeLimited(f.bytes, limit) ?: continue
                     val fw = bmp.width
                     val fh = bmp.height
@@ -3804,7 +6060,11 @@ jobs:
                         Astro.despeckle(px, w, h)
                         acc = px
                       } else {
-                        merger = Merger(w, h, px)
+                        val mg = Merger(w, h, px)
+                        mg.maxFrames = 30
+                        // blotchy sensor noise makes the built-in noise estimate too low: the merge may widen its tolerance (more for the sky)
+                        mg.maxK = if (sub == 2) 4f else if (sub == 0 || sub == 4) 2f else 1f
+                        merger = mg
                         firstBytes = f.bytes
                       }
                       used = 1
@@ -3821,6 +6081,7 @@ jobs:
                     }
                   }
                   if (used > 0) {
+                    val msig = merger?.mergedSigma() ?: 0f
                     var px: IntArray = if (sub == 3) (acc ?: IntArray(0)) else (merger?.finish() ?: IntArray(0))
                     merger = null
                     acc = null
@@ -3830,14 +6091,23 @@ jobs:
                       ep = EnhParams(1, false, 3, 0, false, true, 1f, 1f)
                       label = "Moon Photo Saved"
                     } else if (sub == 2) {
+                      // sky: remove the noise first (on the dark linear data), then stretch, so the stretch cannot blow it up
                       Astro.despeckle(px, w, h)
+                      Astro.skyDenoise(px, w, h)
                       Astro.skyStretch(px, w, h, 8f, 0.75f, 1.15f)
                       ep = EnhParams(2, false, 1, 0, false, false, 1f, 1f)
-                      label = "Stars Photo Saved"
+                      label = "Stars Photo Saved ($used frames)"
                     } else if (sub == 3) {
+                      Astro.skyDenoise(px, w, h)
                       Astro.skyStretch(px, w, h, 8f, 0.9f, 1.15f)
                       ep = EnhParams(2, false, 1, 0, false, false, 1f, 1f)
                       label = "Star Trails Saved ($used frames)"
+                    } else if (sub == 4) {
+                      var nb = 0
+                      if (brk.isNotEmpty() && bw > 0) nb = Hdr.fuse(px, w, h, brk, bw, bh, 1.3f, motion)
+                      brk.clear()
+                      ep = photoParams(z)
+                      label = if (nb > 0) "Pro HDR Saved ($used + $nb frames)" else "Pro HDR Saved ($used frames, bracket not usable)"
                     } else {
                       ep = photoParams(z)
                       label = "Enhanced Photo Saved ($used frames)"
@@ -3849,8 +6119,10 @@ jobs:
                       hh = w
                     }
                     if (rot != 0) px = Astro.rotateInts(px, w, h, rot)
-                    val faces = if (sub == 0 && procOn && beautyLv > 0) facesOfInts(px, ww, hh) else emptyList<Rect>()
-                    val res = enhanceInts(px, ww, hh, ep, faces)
+                    val faces = if ((sub == 0 || sub == 4) && procOn && beautyLv > 0) facesOfInts(px, ww, hh) else emptyList<Rect>()
+                    // Enhanced: tell the enhancer the noise level measured from the frame differences (its own estimate only sees fine grain)
+                    if (sub == 0 || sub == 4) Algo.knownSigma = msig
+                    val res = try { enhanceInts(px, ww, hh, ep, faces) } finally { Algo.knownSigma = 0f }
                     px = IntArray(0)
                     out = jpegOf(res, ww, hh)
                   } else {
@@ -3859,6 +6131,7 @@ jobs:
                 } catch (e: OutOfMemoryError) {
                   merger = null
                   acc = null
+                  brk.clear()
                   out = null
                   System.gc()
                   val fb = firstBytes
@@ -3888,52 +6161,6 @@ jobs:
               }
             }
 
-            private fun c8(v: Float): Int = if (v < 0f) 0 else if (v > 255f) 255 else v.toInt()
-
-            private fun boxF(src: FloatArray, w: Int, h: Int, r: Int): FloatArray {
-              val t = FloatArray(src.size)
-              val o = FloatArray(src.size)
-              val div = (2 * r + 1).toFloat()
-              for (y in 0 until h) {
-                val b = y * w
-                var sum = 0f
-                for (i in -r..r) sum += src[b + i.coerceIn(0, w - 1)]
-                for (x in 0 until w) {
-                  t[b + x] = sum / div
-                  sum += src[b + (x + r + 1).coerceAtMost(w - 1)] - src[b + (x - r).coerceAtLeast(0)]
-                }
-              }
-              for (x in 0 until w) {
-                var sum = 0f
-                for (i in -r..r) sum += t[i.coerceIn(0, h - 1) * w + x]
-                for (y in 0 until h) {
-                  o[y * w + x] = sum / div
-                  sum += t[(y + r + 1).coerceAtMost(h - 1) * w + x] - t[(y - r).coerceAtLeast(0) * w + x]
-                }
-              }
-              return o
-            }
-
-            private fun guided(gi: FloatArray, pp: FloatArray, w: Int, h: Int, r: Int, eps: Float): FloatArray {
-              val n = gi.size
-              val mI = boxF(gi, w, h, r)
-              val mp = boxF(pp, w, h, r)
-              val cII = boxF(FloatArray(n) { gi[it] * gi[it] }, w, h, r)
-              val cIp = boxF(FloatArray(n) { gi[it] * pp[it] }, w, h, r)
-              val aa = FloatArray(n)
-              val bb = FloatArray(n)
-              for (i in 0 until n) {
-                val v = cII[i] - mI[i] * mI[i]
-                val c = cIp[i] - mI[i] * mp[i]
-                val k = c / (v + eps)
-                aa[i] = k
-                bb[i] = mp[i] - k * mI[i]
-              }
-              val ma = boxF(aa, w, h, r)
-              val mb = boxF(bb, w, h, r)
-              return FloatArray(n) { (ma[it] * gi[it] + mb[it]).coerceIn(0f, 1f) }
-            }
-
             private fun detectFaces(bmp: Bitmap): List<Rect> {
               return try {
                 val sc = Math.min(1f, 1000f / Math.max(bmp.width, bmp.height))
@@ -3958,195 +6185,37 @@ jobs:
               }
             }
 
-            private fun portrait(src: Bitmap, faces: List<Rect>): Bitmap? {
+            // person mask (0..1, 1 = person) of a picture, same size as the picture; the blur itself is Portrait.render
+            private fun segmentPerson(src: Bitmap): FloatArray? {
               val seg = Segmentation.getClient(SelfieSegmenterOptions.Builder().setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE).build())
-              val mask = Tasks.await(seg.process(InputImage.fromBitmap(src, 0)))
-              seg.close()
-              val mw = mask.width
-              val mh = mask.height
-              val m = FloatArray(mw * mh)
-              mask.buffer.asFloatBuffer().get(m)
-              val w = src.width
-              val h = src.height
-              // 1) work on a reduced copy
-              val s1 = Math.min(1f, 1024f / Math.max(w, h))
-              val lw = Math.max(16, (w * s1).toInt())
-              val lh = Math.max(16, (h * s1).toInt())
-              val small = Bitmap.createScaledBitmap(src, lw, lh, true)
-              val sp = IntArray(lw * lh)
-              small.getPixels(sp, 0, lw, 0, 0, lw, lh)
-              if (small !== src) small.recycle()
-              val n = lw * lh
-              val a = FloatArray(n)
-              var cnt = 0
-              for (y in 0 until lh) {
-                val my = Math.min(mh - 1, y * mh / lh)
-                for (x in 0 until lw) {
-                  val v = m[my * mw + Math.min(mw - 1, x * mw / lw)]
-                  a[y * lw + x] = v
-                  if (v > 0.5f) cnt++
-                }
-              }
-              if (cnt < 0.03f * n) return null
-              // 2) faces are always part of the subject
-              for (f in faces) {
-                val cx = (f.left + f.right) / 2f * s1
-                val cy = ((f.top + f.bottom) / 2f - f.height() * 0.04f) * s1
-                val rx = f.width() * 0.6f * s1
-                val ry = f.height() * 0.7f * s1
-                if (rx < 2f || ry < 2f) continue
-                for (y in Math.max(0, (cy - ry).toInt())..Math.min(lh - 1, (cy + ry).toInt())) {
-                  val dy = (y - cy) / ry
-                  for (x in Math.max(0, (cx - rx).toInt())..Math.min(lw - 1, (cx + rx).toInt())) {
-                    val dx = (x - cx) / rx
-                    if (dx * dx + dy * dy < 1f && a[y * lw + x] < 0.95f) a[y * lw + x] = 0.95f
+              try {
+                val mask = Tasks.await(seg.process(InputImage.fromBitmap(src, 0)))
+                val mw = mask.width
+                val mh = mask.height
+                val m = FloatArray(mw * mh)
+                mask.buffer.asFloatBuffer().get(m)
+                val lw = src.width
+                val lh = src.height
+                if (mw == lw && mh == lh) return m
+                val o = FloatArray(lw * lh)
+                for (y in 0 until lh) {
+                  val fy = ((y + 0.5f) * mh / lh - 0.5f).coerceIn(0f, mh - 1f)
+                  val y0 = fy.toInt()
+                  val y1 = Math.min(mh - 1, y0 + 1)
+                  val ty = fy - y0
+                  for (x in 0 until lw) {
+                    val fx = ((x + 0.5f) * mw / lw - 0.5f).coerceIn(0f, mw - 1f)
+                    val x0 = fx.toInt()
+                    val x1 = Math.min(mw - 1, x0 + 1)
+                    val tx = fx - x0
+                    o[y * lw + x] = (m[y0 * mw + x0] * (1f - tx) + m[y0 * mw + x1] * tx) * (1f - ty) +
+                      (m[y1 * mw + x0] * (1f - tx) + m[y1 * mw + x1] * tx) * ty
                   }
                 }
+                return o
+              } finally {
+                seg.close()
               }
-              // 3) snap the soft mask to real image edges (guided filter)
-              val gi = FloatArray(n)
-              for (i in 0 until n) {
-                val p = sp[i]
-                gi[i] = (((p shr 16) and 255) * 77 + ((p shr 8) and 255) * 151 + (p and 255) * 28) / 65280f
-              }
-              var q = guided(gi, a, lw, lh, Math.max(4, lw / 128), 0.001f)
-              q = guided(gi, q, lw, lh, Math.max(2, lw / 256), 0.0005f)
-              for (i in 0 until n) {
-                val t = ((q[i] - 0.35f) / 0.3f).coerceIn(0f, 1f)
-                a[i] = t * t * (3f - 2f * t)
-              }
-              // 4) distance from subject -> blur radius (farther = blurrier)
-              val inf = 1_000_000
-              val ds = IntArray(n)
-              for (i in 0 until n) ds[i] = if (a[i] > 0.5f) 0 else inf
-              for (y in 0 until lh) {
-                for (x in 0 until lw) {
-                  val i = y * lw + x
-                  var v = ds[i]
-                  if (x > 0) v = Math.min(v, ds[i - 1] + 3)
-                  if (y > 0) {
-                    v = Math.min(v, ds[i - lw] + 3)
-                    if (x > 0) v = Math.min(v, ds[i - lw - 1] + 4)
-                    if (x < lw - 1) v = Math.min(v, ds[i - lw + 1] + 4)
-                  }
-                  ds[i] = v
-                }
-              }
-              for (y in lh - 1 downTo 0) {
-                for (x in lw - 1 downTo 0) {
-                  val i = y * lw + x
-                  var v = ds[i]
-                  if (x < lw - 1) v = Math.min(v, ds[i + 1] + 3)
-                  if (y < lh - 1) {
-                    v = Math.min(v, ds[i + lw] + 3)
-                    if (x < lw - 1) v = Math.min(v, ds[i + lw + 1] + 4)
-                    if (x > 0) v = Math.min(v, ds[i + lw - 1] + 4)
-                  }
-                  ds[i] = v
-                }
-              }
-              val rmax = lw * 0.026f * apMul[apIdx]
-              val far = lw * 0.16f
-              val rd = FloatArray(n)
-              for (i in 0 until n) {
-                if (a[i] >= 0.98f) {
-                  rd[i] = 0f
-                } else {
-                  val dn = Math.min(1f, (ds[i] / 3f) / far)
-                  rd[i] = rmax * (0.3f + 0.7f * dn * dn * (3f - 2f * dn))
-                }
-              }
-              // 5) disc (bokeh) blur of the background only, bright points weigh more
-              val ns = 40
-              val vx = FloatArray(ns)
-              val vy = FloatArray(ns)
-              val vr = FloatArray(ns)
-              for (k in 0 until ns) {
-                val rr = Math.sqrt((k + 0.5) / ns).toFloat()
-                val th = (k * 2.399963).toFloat()
-                vx[k] = rr * Math.cos(th.toDouble()).toFloat()
-                vy[k] = rr * Math.sin(th.toDouble()).toFloat()
-                vr[k] = rr
-              }
-              val plate = IntArray(n)
-              for (y in 0 until lh) {
-                for (x in 0 until lw) {
-                  val i = y * lw + x
-                  val rad = rd[i]
-                  if (rad < 0.8f) {
-                    plate[i] = sp[i]
-                  } else {
-                    val ang = (((x * 73856093) xor (y * 19349663)) and 1023) * 0.0061359f
-                    val cs = Math.cos(ang.toDouble()).toFloat()
-                    val sn = Math.sin(ang.toDouble()).toFloat()
-                    var sr = 0f
-                    var sg = 0f
-                    var sb = 0f
-                    var sw = 0f
-                    for (k in 0 until ns) {
-                      val ox = (vx[k] * cs - vy[k] * sn) * rad
-                      val oy = (vx[k] * sn + vy[k] * cs) * rad
-                      val sx = (x + ox + 0.5f).toInt().coerceIn(0, lw - 1)
-                      val sy = (y + oy + 0.5f).toInt().coerceIn(0, lh - 1)
-                      val j = sy * lw + sx
-                      if (a[j] > 0.6f) continue
-                      val p = sp[j]
-                      val pr = (p shr 16) and 255
-                      val pg = (p shr 8) and 255
-                      val pb = p and 255
-                      val l = (pr * 77 + pg * 151 + pb * 28) shr 8
-                      var wt = 0.8f + 0.5f * vr[k]
-                      if (l > 200) wt *= 1f + 5f * (l - 200) / 55f
-                      sr += pr * wt
-                      sg += pg * wt
-                      sb += pb * wt
-                      sw += wt
-                    }
-                    plate[i] = if (sw > 0f) {
-                      (255 shl 24) or (c8(sr / sw) shl 16) or (c8(sg / sw) shl 8) or c8(sb / sw)
-                    } else sp[i]
-                  }
-                }
-              }
-              // 6) upscale the blurred plate and composite with the sharp original
-              val pbm = Bitmap.createBitmap(lw, lh, Bitmap.Config.ARGB_8888)
-              pbm.setPixels(plate, 0, lw, 0, 0, lw, lh)
-              val big = Bitmap.createScaledBitmap(pbm, w, h, true)
-              if (big !== pbm) pbm.recycle()
-              val bp = IntArray(w * h)
-              big.getPixels(bp, 0, w, 0, 0, w, h)
-              big.recycle()
-              val px = IntArray(w * h)
-              src.getPixels(px, 0, w, 0, 0, w, h)
-              for (y in 0 until h) {
-                val fy = ((y + 0.5f) * lh / h - 0.5f).coerceIn(0f, lh - 1f)
-                val y0 = fy.toInt()
-                val y1 = Math.min(lh - 1, y0 + 1)
-                val ty = fy - y0
-                for (x in 0 until w) {
-                  val fx = ((x + 0.5f) * lw / w - 0.5f).coerceIn(0f, lw - 1f)
-                  val x0 = fx.toInt()
-                  val x1 = Math.min(lw - 1, x0 + 1)
-                  val tx = fx - x0
-                  val al = (a[y0 * lw + x0] * (1f - tx) + a[y0 * lw + x1] * tx) * (1f - ty) +
-                    (a[y1 * lw + x0] * (1f - tx) + a[y1 * lw + x1] * tx) * ty
-                  if (al < 0.995f) {
-                    val i = y * w + x
-                    val p = px[i]
-                    val bq = bp[i]
-                    val inv = 1f - al
-                    val nz = (((x * 1103515245 + y * 12345) ushr 13) and 255) / 128f - 1f
-                    val gr = nz * 2.5f * inv
-                    val r = c8(((p shr 16) and 255) * al + ((bq shr 16) and 255) * inv + gr)
-                    val g = c8(((p shr 8) and 255) * al + ((bq shr 8) and 255) * inv + gr)
-                    val b = c8((p and 255) * al + (bq and 255) * inv + gr)
-                    px[i] = (255 shl 24) or (r shl 16) or (g shl 8) or b
-                  }
-                }
-              }
-              val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-              out.setPixels(px, 0, w, 0, 0, w, h)
-              return out
             }
 
             private fun onPause(v: TextView) {
@@ -4178,7 +6247,7 @@ jobs:
                   pauseChip.text = "⏸"
                   reveal(pauseChip, false)
                   updateShutter()
-                  info.text = resN[resIdx]
+                  info.text = modeInfo()
                   if (e.hasError()) toast("Error ${e.error}") else saved(e.outputResults.outputUri, "video/*", "Video Saved")
                   if (pendingFlip) {
                     pendingFlip = false
